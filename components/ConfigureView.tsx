@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { AlertTriangle, CheckCircle2, ExternalLink, RotateCcw } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ExternalLink } from 'lucide-react';
 import { RamBudgetEstimate, WebDavPluginConfig } from '@/lib/webdav-types';
 import { ConfigValidationError } from '@/lib/webdav-validator';
 
@@ -13,7 +13,6 @@ interface ConfigureViewProps {
     key: K,
     value: WebDavPluginConfig[K]
   ) => void;
-  onReset: () => void;
 }
 
 export default function ConfigureView({
@@ -21,7 +20,6 @@ export default function ConfigureView({
   errors,
   ram,
   onChange,
-  onReset,
 }: ConfigureViewProps) {
   const errFor = (field: keyof WebDavPluginConfig) =>
     errors.find((e) => e.field === field)?.message;
@@ -30,31 +28,21 @@ export default function ConfigureView({
 
   return (
     <div className="space-y-8">
-      <div className="flex flex-col gap-4 border-b border-[#E2E8F0] pb-6 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <h1 className="max-w-2xl text-2xl font-semibold tracking-tight text-[#0F172A] [text-wrap:balance] sm:text-3xl">
-            Configure USB WebDAV Shard Defaults
-          </h1>
-          <p className="mt-1.5 max-w-2xl text-sm text-[#475569]">
-            Tailored for Samsung SmartTV QA43Q65BAKXXT (Tizen 6.5) running Vetro.
-            All settings can also be changed live later inside the TV&apos;s WebDAV tab.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={onReset}
-          className="inline-flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-[#E2E8F0] bg-white px-4 py-2 text-sm font-medium text-[#0F172A] transition-colors hover:bg-[#F8FAFC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
-        >
-          <RotateCcw className="h-4 w-4 text-[#475569]" />
-          Reset defaults
-        </button>
+      <div className="border-b border-[#E2E8F0] pb-6">
+        <h1 className="max-w-2xl text-2xl font-semibold tracking-tight text-[#0F172A] [text-wrap:balance] sm:text-3xl">
+          Configure USB WebDAV Shard Defaults
+        </h1>
+        <p className="mt-1.5 max-w-2xl text-sm text-[#475569]">
+          Tailored for Samsung SmartTV QA43Q65BAKXXT (Tizen 6.5) running Vetro.
+          All settings can also be changed live later inside the TV&apos;s WebDAV tab.
+        </p>
       </div>
 
       <div className="grid grid-cols-1 items-stretch gap-8 xl:grid-cols-12">
         {/* Left: Configuration Form */}
         <div className="rounded-xl border border-[#E2E8F0] bg-white p-6 xl:col-span-7">
           {/* Section 1: Identity & Auth */}
-          <div className="pb-6">
+          <div id="identity" className="scroll-mt-24 pb-6">
             <h2 className="text-base font-semibold text-[#0F172A]">
               01. Shard Identity &amp; Authentication
             </h2>
@@ -177,7 +165,7 @@ export default function ConfigureView({
           </div>
 
           {/* Section 2: USB Auto-Detection */}
-          <div className="border-t border-[#E2E8F0] py-6">
+          <div id="usb-detection" className="scroll-mt-24 border-t border-[#E2E8F0] py-6">
             <h2 className="text-base font-semibold text-[#0F172A]">
               02. USB HDD Detection &amp; Access Policy
             </h2>
@@ -372,7 +360,7 @@ export default function ConfigureView({
 
         {/* Right: RAM Budget & Comparison Table */}
         <div className="flex flex-col gap-6 xl:col-span-5">
-          <div className="rounded-xl border border-[#E2E8F0] bg-white p-6">
+          <div id="memory-budget" className="scroll-mt-24 rounded-xl border border-[#E2E8F0] bg-white p-6">
             <div className="flex items-baseline justify-between gap-4">
               <h2 className="text-base font-semibold text-[#0F172A]">
                 TV Memory Budget Ceiling
@@ -437,7 +425,7 @@ export default function ConfigureView({
             </div>
           </div>
 
-          <div className="flex-1 rounded-xl border border-[#E2E8F0] bg-white p-6">
+          <div id="ftp-comparison" className="scroll-mt-24 flex-1 rounded-xl border border-[#E2E8F0] bg-white p-6">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h2 className="text-base font-semibold text-[#0F172A]">
                 WebDAV vs. Reference FTP Shard

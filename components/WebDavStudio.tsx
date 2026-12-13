@@ -1,13 +1,13 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import React, { useMemo, useState } from 'react';
+import { motion } from 'motion/react';
 import {
-  BookOpen,
-  Code2,
-  Download,
-  Monitor,
-  SlidersHorizontal,
+  Cpu,
+  HardDrive,
+  RotateCcw,
+  Scale,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   DEFAULT_PLUGIN_CONFIG,
@@ -17,28 +17,20 @@ import { buildPluginPackage } from '@/lib/webdav-generator';
 import {
   estimateRamBudget,
   runComplianceChecks,
-  sha256Hex,
   validateConfig,
 } from '@/lib/webdav-validator';
 import ConfigureView from './ConfigureView';
-import InspectorView from './InspectorView';
-import TvPreviewView from './TvPreviewView';
-import InstallGuideView from './InstallGuideView';
 
-type StudioTab = 'configure' | 'inspector' | 'preview' | 'install';
-
-const NAV_ITEMS: { id: StudioTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
-  { id: 'configure', label: 'Configure', icon: SlidersHorizontal },
-  { id: 'inspector', label: 'Inspector', icon: Code2 },
-  { id: 'preview', label: 'TV Preview', icon: Monitor },
-  { id: 'install', label: 'Install Guide', icon: BookOpen },
+const SECTION_LINKS = [
+  { id: 'identity', label: 'Identity & Auth', icon: ShieldCheck },
+  { id: 'usb-detection', label: 'USB Detection', icon: HardDrive },
+  { id: 'memory-budget', label: 'Memory Budget', icon: Cpu },
+  { id: 'ftp-comparison', label: 'FTP Comparison', icon: Scale },
 ];
 
 export default function WebDavStudio() {
   const [config, setConfig] = useState<WebDavPluginConfig>(DEFAULT_PLUGIN_CONFIG);
-  const [activeTab, setActiveTab] = useState<StudioTab>('configure');
-  const [sha256, setSha256] = useState<string>('');
-  const [downloadNotice, setDownloadNotice] = useState<string>('');
+  const [activeSection, setActiveSection] = useState<string>('identity');
 
   const errors = useMemo(() => validateConfig(config), [config]);
   const pkg = useMemo(() => buildPluginPackage(config), [config]);
@@ -46,20 +38,9 @@ export default function WebDavStudio() {
   const checks = useMemo(() => runComplianceChecks(pkg, config), [pkg, config]);
   const ram = useMemo(() => estimateRamBudget(config), [config]);
 
-  const bundleFilename = `${pkg.manifest.id}-${pkg.manifest.version}.vplugin`;
   const bundleKb = (new Blob([vpluginText]).size / 1024).toFixed(1);
   const failCount = checks.filter((c) => c.status === 'fail').length;
   const warnCount = checks.filter((c) => c.status === 'warn').length;
-
-  useEffect(() => {
-    let cancelled = false;
-    sha256Hex(vpluginText).then((hash) => {
-      if (!cancelled) setSha256(hash);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [vpluginText]);
 
   const handleChange = <K extends keyof WebDavPluginConfig>(
     key: K,
@@ -72,24 +53,12 @@ export default function WebDavStudio() {
     setConfig(DEFAULT_PLUGIN_CONFIG);
   };
 
-  const handleDownloadBundle = () => {
-    if (errors.length > 0) {
-      setActiveTab('configure');
-      setDownloadNotice('Fix highlighted validation errors first.');
-      setTimeout(() => setDownloadNotice(''), 2800);
-      return;
+  const jumpTo = (id: string) => {
+    setActiveSection(id);
+    const el = document.getElementById(id);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
-    const blob = new Blob([vpluginText], {
-      type: 'application/json;charset=utf-8',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = bundleFilename;
-    a.click();
-    URL.revokeObjectURL(url);
-    setDownloadNotice(`Downloaded ${bundleFilename}`);
-    setTimeout(() => setDownloadNotice(''), 2800);
   };
 
   return (
@@ -98,26 +67,32 @@ export default function WebDavStudio() {
       <header className="sticky top-0 z-20 border-b border-[#E2E8F0] bg-white">
         <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-8 px-6 py-3.5">
           {/* Zone 1: Single text element wordmark */}
-          <button
-            type="button"
-            onClick={() => setActiveTab('configure')}
-            className="shrink-0 whitespace-nowrap text-left text-lg font-bold tracking-tight text-[#0F172A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
+          <a
+            href="#identity"
+            onClick={(e) => {
+              e.preventDefault();
+              jumpTo('identity');
+            }}
+            className="shrink-0 whitespace-nowrap text-lg font-bold tracking-tight text-[#0F172A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
           >
             WebDAV Shard Studio
-          </button>
+          </a>
 
           {/* Zone 2: 4 clean single-line text navigation links */}
           <nav
             aria-label="Primary"
             className="hidden items-center gap-6 md:flex"
           >
-            {NAV_ITEMS.map((item) => {
-              const active = activeTab === item.id;
+            {SECTION_LINKS.map((item) => {
+              const active = activeSection === item.id;
               return (
-                <button
+                <a
                   key={item.id}
-                  type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  href={`#${item.id}`}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    jumpTo(item.id);
+                  }}
                   className={`shrink-0 whitespace-nowrap border-b-2 py-1 text-sm font-medium transition-colors ${
                     active
                       ? 'border-[#2563EB] text-[#0F172A]'
@@ -125,25 +100,20 @@ export default function WebDavStudio() {
                   }`}
                 >
                   {item.label}
-                </button>
+                </a>
               );
             })}
           </nav>
 
           {/* Zone 3: 1 primary action */}
-          <div className="flex shrink-0 items-center gap-3">
-            {downloadNotice && (
-              <span className="hidden text-xs font-medium text-[#2563EB] sm:inline">
-                {downloadNotice}
-              </span>
-            )}
+          <div className="flex shrink-0 items-center">
             <button
               type="button"
-              onClick={handleDownloadBundle}
-              className="inline-flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg bg-[#2563EB] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#1D4ED8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
+              onClick={handleReset}
+              className="inline-flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-[#E2E8F0] bg-white px-4 py-2 text-sm font-medium text-[#0F172A] transition-colors hover:bg-[#F8FAFC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
             >
-              <Download className="h-4 w-4" />
-              Download .vplugin
+              <RotateCcw className="h-4 w-4 text-[#475569]" />
+              Reset defaults
             </button>
           </div>
         </div>
@@ -151,39 +121,18 @@ export default function WebDavStudio() {
 
       {/* Workspace Canvas: Sidebar + Main Viewport */}
       <div className="mx-auto flex max-w-[1440px] flex-col lg:flex-row">
-        {/* Mobile tab switcher */}
-        <div className="flex gap-2 overflow-x-auto border-b border-[#E2E8F0] bg-white px-6 py-2.5 md:hidden">
-          {NAV_ITEMS.map((item) => {
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`h-9 shrink-0 whitespace-nowrap rounded-md px-3 text-xs font-medium transition-colors ${
-                  active
-                    ? 'bg-[#0F172A] text-white'
-                    : 'text-[#475569] hover:bg-[#F1F5F9]'
-                }`}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </div>
-
         {/* Left Sidebar (260px) */}
         <aside className="hidden w-[260px] shrink-0 border-r border-[#E2E8F0] bg-white lg:block">
           <div className="sticky top-[65px] space-y-6 p-6">
             <nav aria-label="Workspace sections" className="space-y-1">
-              {NAV_ITEMS.map((item) => {
+              {SECTION_LINKS.map((item) => {
                 const Icon = item.icon;
-                const active = activeTab === item.id;
+                const active = activeSection === item.id;
                 return (
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setActiveTab(item.id)}
+                    onClick={() => jumpTo(item.id)}
                     className={`flex h-10 w-full items-center gap-3 whitespace-nowrap rounded-lg px-3 text-sm font-medium transition-colors ${
                       active
                         ? 'bg-[#EFF6FF] text-[#2563EB]'
@@ -265,41 +214,18 @@ export default function WebDavStudio() {
 
         {/* Main Viewport */}
         <main className="min-w-0 flex-1 p-6 sm:p-8 lg:p-10">
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={activeTab}
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
-            >
-              {activeTab === 'configure' && (
-                <ConfigureView
-                  config={config}
-                  errors={errors}
-                  ram={ram}
-                  onChange={handleChange}
-                  onReset={handleReset}
-                />
-              )}
-              {activeTab === 'inspector' && (
-                <InspectorView
-                  pkg={pkg}
-                  checks={checks}
-                  vpluginText={vpluginText}
-                />
-              )}
-              {activeTab === 'preview' && <TvPreviewView config={config} />}
-              {activeTab === 'install' && (
-                <InstallGuideView
-                  config={config}
-                  sha256={sha256}
-                  bundleFilename={bundleFilename}
-                  onDownloadBundle={handleDownloadBundle}
-                />
-              )}
-            </motion.div>
-          </AnimatePresence>
+          <motion.div
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
+          >
+            <ConfigureView
+              config={config}
+              errors={errors}
+              ram={ram}
+              onChange={handleChange}
+            />
+          </motion.div>
         </main>
       </div>
     </div>
