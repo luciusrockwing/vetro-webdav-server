@@ -159,7 +159,8 @@ function rootPathError(p) {
 
 function decodeBase64(b64) {
     try {
-        return (typeof Buffer.from === 'function' ? Buffer.from(b64, 'base64') : new Buffer(b64, 'base64')).toString('utf8');
+        var buf = (typeof Buffer.from === 'function' && Buffer.from !== Uint8Array.from) ? Buffer.from(b64, 'base64') : new Buffer(b64, 'base64');
+        return buf.toString('utf8');
     } catch (e) {
         return '';
     }
@@ -1133,7 +1134,7 @@ module.exports = function (ctx) {
     // ---- Vetro dashboard tab ------------------------------------------------
 
     function sendJson(res, code, obj) {
-        res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(obj));
     }
 
@@ -1267,7 +1268,7 @@ module.exports = function (ctx) {
             '<div id="events" class="small">loading...</div>',
             '<h3>Connect</h3>',
             '<p>macOS Finder (Cmd+K): <code id="davUrl"></code><br>',
-            'Windows Explorer: Map Network Drive to <code id="davUrl2"></code> (or <code>net use Z: http://TV_IP:' + defaultPort + ' /user:' + defaultUser + ' PASS</code>)<br>',
+            'Windows Explorer: Map Network Drive to <code id="davUrl2"></code> (or <code id="davNetUse"></code>)<br>',
             'VLC / Kodi: Add WebDAV network source on port <code id="davPort"></code></p>',
             '<script>',
             'var FIELDS=["user","password","port","root","maxClients","idleSec","streamHwmKb","lockTtlSec"];',
@@ -1277,6 +1278,7 @@ module.exports = function (ctx) {
             'var u="http://"+location.hostname+":"+s.port+"/";',
             'document.getElementById("davUrl").textContent=u;',
             'document.getElementById("davUrl2").textContent=u;',
+            'document.getElementById("davNetUse").textContent="net use Z: http://"+location.hostname+":"+s.port+" /user:"+s.user+" YOUR_PASSWORD";',
             'document.getElementById("davPort").textContent=s.port;',
             'el.textContent="Port "+s.port+" · user "+s.user+(s.defaultCreds?" (default credentials)":"")+" · sockets "+s.clients+" · locks "+s.locks+" · buf "+s.streamHwmKb+" KiB · root "+(s.root||"none")+" · up "+s.uptimeSec+"s";',
             'el.textContent+=" · mounts: "+(s.usb&&s.usb.length?s.usb.join(", "):"none");',
@@ -1298,19 +1300,20 @@ module.exports = function (ctx) {
             'o.readOnly=document.getElementById("readOnly").checked;',
             'o.enableLocks=document.getElementById("enableLocks").checked;',
             'o.enableRange=document.getElementById("enableRange").checked;',
-            'fetch("settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(o)})',
+            'fetch("settings",{method:"POST",headers:{"Content-Type":"text/plain"},body:JSON.stringify(o)})',
             '.then(function(r){return r.json()}).then(function(r){var m=document.getElementById("msg");',
             'if(r&&r.ok){m.textContent=r.restarted?"Saved - WebDAV restarted on new port.":"Saved.";jget("settings",fill);refreshAll()}',
             'else m.textContent="Error: "+(r&&r.error?r.error:"unknown")})',
             '.catch(function(e){document.getElementById("msg").textContent="Error: "+String(e)});return false};',
             '</script></body></html>'
         ].join('\n');
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(html);
     }
 
     function route(req, res, sub) {
         try {
+            sub = String(sub || '').replace(/\?.*$/, '').replace(/^\/+/, '');
             if (sub === 'ui' && req.method === 'GET') { uiPage(res); return true; }
             if (sub === 'status') {
                 if (req.method !== 'GET') { sendJson(res, 405, { error: 'GET only' }); return true; }
