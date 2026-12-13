@@ -115,8 +115,14 @@ function mimeOf(filePath) {
     return MIME_MAP[ext] || 'application/octet-stream';
 }
 
+function safeDate(d, fallback) {
+    if (d instanceof Date && !isNaN(d.getTime())) return d;
+    return fallback || new Date(0);
+}
+
 function etagOf(st) {
-    return '"' + st.size.toString(16) + '-' + Math.floor(st.mtime.getTime()).toString(16) + '"';
+    var mt = safeDate(st && st.mtime);
+    return '"' + st.size.toString(16) + '-' + Math.floor(mt.getTime()).toString(16) + '"';
 }
 
 var PBKDF2_OLD_ORDER;
@@ -202,9 +208,12 @@ function detectTvIp() {
     }
 }
 
+function noop() {}
+
 module.exports = function (ctx) {
     var cfg = mixConfig(ctx.config.get());
     var server = null;
+    var listening = false;
     var activeSockets = [];
     var boundPort = cfg.port;
     var startSeq = 0;
@@ -218,6 +227,9 @@ module.exports = function (ctx) {
     var ipFails = Object.create(null);
     var locks = Object.create(null);
     var events = [];
+    var authCacheSecret = crypto.randomBytes(32);
+    var authCacheKey = '';
+    var authCacheDigest = '';
 
     function log(msg) {
         var d = new Date();
@@ -370,19 +382,28 @@ module.exports = function (ctx) {
                     rootCache = null;
                     listMounts(function (found) {
                         if (!found.length) return cb(null);
-                        resolveRoot(found[0], function (r) { if (r && r !== rootCache) log('usb root: ' + r); if (r) rootCache = r; cb(rootCache); });
+                        resolveRoot(found[0], function (r) { if (r && r !== rootCache) log('usb root: ' + r); rootCache = r || null; cb(rootCache); });
                     });
                 });
                 return;
             }
-            listMounts(function (found) {
-                if (!found.length) return cb(rootCache);
-                resolveRoot(found[0], function (r) { if (r && r !== rootCache) log('usb root: ' + r); if (r) rootCache = r; cb(rootCache); });
+            if (force) rootCache = null;
+            listMounts(force, function (found) {
+                if (!found.length) { rootCache = null; return cb(null); }
+                resolveRoot(found[0], function (r) { if (r && r !== rootCache) log('usb root: ' + r); rootCache = r || null; cb(rootCache); });
             });
             return;
         }
-        if (rootCache && !force) return cb(rootCache);
-        resolveRoot(cfg.root, function (r) { if (r && r !== rootCache) log('usb root: ' + r); if (r) rootCache = r; cb(rootCache); });
+        if (rootCache && !force) {
+            fs.stat(rootCache, function (err) {
+                if (!err) return cb(rootCache);
+                rootCache = null;
+                resolveRoot(cfg.root, function (r) { if (r) log('usb root: ' + r); rootCache = r || null; cb(rootCache); });
+            });
+            return;
+        }
+        if (force) rootCache = null;
+        resolveRoot(cfg.root, function (r) { if (r && r !== rootCache) log('usb root: ' + r); rootCache = r || null; cb(rootCache); });
     }
 
     // ---- path sandbox -------------------------------------------------------
@@ -439,30 +460,40 @@ module.exports = function (ctx) {
         return '/' + rel.split(path.sep).join('/');
     }
 
-    function safePath(root, full, cb) {
-        if (full === root) return cb(root);
+    function safePath(root, full, cb, opts) {
+        var o = opts || {};
+        if (full === root) return cb(o.noRootTarget ? null : root);
         var parent = path.dirname(full);
         var base = path.basename(full);
-        if (parent === root) return leafCheck(root, base, root, cb);
+        if (!base || base === '.' || base === '..') return cb(null);
+        if (parent === root) return leafCheck(root, base, root, cb, o);
         fs.realpath(parent, function (err, rp) {
             if (err) return cb(null);
             if (rp !== root && rp.slice(0, root.length + 1) !== root + '/') return cb(null);
-            leafCheck(root, base, rp, cb);
+            leafCheck(root, base, rp, cb, o);
         });
     }
 
-    function leafCheck(root, base, rp, cb) {
+    function leafCheck(root, base, rp, cb, opts) {
         var real = path.join(rp, base);
-        fs.realpath(real, function (err, rl) {
-            if (err) {
-                fs.lstat(real, function (e2, lst) {
-                    if (!e2 && lst && lst.isSymbolicLink && lst.isSymbolicLink()) return cb(null);
+        if (real === root) return cb(opts.noRootTarget ? null : root);
+        fs.lstat(real, function (lErr, lst) {
+            if (lErr) {
+                if (lErr.code === 'ENOENT') return cb(real);
+                return cb(null);
+            }
+            if (lst.isSymbolicLink && lst.isSymbolicLink()) {
+                if (opts.unlinkSymlink) return cb(real);
+                if (opts.noSymlink) return cb(null);
+                fs.realpath(real, function (rErr, rl) {
+                    if (rErr) return cb(null);
+                    if (rl !== root && rl.slice(0, root.length + 1) !== root + '/') return cb(null);
+                    if (opts.noRootTarget && rl === root) return cb(null);
                     cb(real);
                 });
                 return;
             }
-            if (rl !== root && rl.slice(0, root.length + 1) !== root + '/') return cb(null);
-            cb(rl);
+            cb(real);
         });
     }
 
@@ -473,6 +504,15 @@ module.exports = function (ctx) {
         var k;
         for (k in locks) {
             if (locks.hasOwnProperty(k) && locks[k].exp <= now) delete locks[k];
+        }
+    }
+
+    function clearLocksUnder(davPath) {
+        delete locks[davPath];
+        var prefix = davPath === '/' ? '/' : davPath + '/';
+        var k;
+        for (k in locks) {
+            if (locks.hasOwnProperty(k) && k.indexOf(prefix) === 0) delete locks[k];
         }
     }
 
@@ -507,7 +547,12 @@ module.exports = function (ctx) {
         return String(a).replace(/^::ffff:/, '');
     }
 
+    function resAlive(res) {
+        return !!(res && !res.finished && !res.writableEnded && !(res.socket && res.socket.destroyed));
+    }
+
     function sendEmpty(res, code, extraHeaders) {
+        if (!resAlive(res)) return;
         var h = extraHeaders || {};
         if (h['Content-Length'] === undefined) h['Content-Length'] = '0';
         res.writeHead(code, h);
@@ -515,6 +560,7 @@ module.exports = function (ctx) {
     }
 
     function sendText(res, code, text, extraHeaders) {
+        if (!resAlive(res)) return;
         var h = extraHeaders || {};
         h['Content-Type'] = 'text/plain; charset=utf-8';
         h['Content-Length'] = Buffer.byteLength(text, 'utf8');
@@ -523,6 +569,7 @@ module.exports = function (ctx) {
     }
 
     function sendXml(res, code, xml, extraHeaders) {
+        if (!resAlive(res)) return;
         var h = extraHeaders || {};
         h['Content-Type'] = 'application/xml; charset=utf-8';
         h['Content-Length'] = Buffer.byteLength(xml, 'utf8');
@@ -540,14 +587,28 @@ module.exports = function (ctx) {
             cb(err || null, err ? null : body);
         }
         req.on('data', function (chunk) {
+            if (done) return;
             body += dec.write(chunk);
             if (body.length > XML_BODY_CAP) {
                 try { if (req.destroy) req.destroy(); else if (req.socket) req.socket.destroy(); } catch (e) {}
                 fin('Request body too large');
             }
         });
-        req.on('end', function () { body += dec.end(); fin(null); });
+        req.on('end', function () { if (done) return; body += dec.end(); fin(null); });
         req.on('error', function () { fin('Read error'); });
+    }
+
+    function authConfigStamp() {
+        return cfg.user + '\u0000' + cfg.pwSalt + '\u0000' + cfg.pwHash + '\u0000' + cfg.password;
+    }
+
+    function credDigest(user, pass) {
+        return crypto.createHmac('sha256', authCacheSecret).update(String(user) + '\u0000' + String(pass)).digest('hex');
+    }
+
+    function clearAuthCache() {
+        authCacheKey = '';
+        authCacheDigest = '';
     }
 
     function checkAuth(req, res, cb) {
@@ -567,13 +628,24 @@ module.exports = function (ctx) {
         var colon = decoded.indexOf(':');
         var user = colon < 0 ? decoded : decoded.slice(0, colon);
         var pass = colon < 0 ? '' : decoded.slice(colon + 1);
-        if (user === cfg.user && pwMatch(pass, cfg)) {
-            if (peer) delete ipFails[peer];
-            return cb();
+        if (user === cfg.user) {
+            var stamp = authConfigStamp();
+            var dig = credDigest(user, pass);
+            if (authCacheDigest && authCacheKey === stamp && sameHex(dig, authCacheDigest)) {
+                if (peer) delete ipFails[peer];
+                return cb();
+            }
+            if (pwMatch(pass, cfg)) {
+                authCacheKey = stamp;
+                authCacheDigest = dig;
+                if (peer) delete ipFails[peer];
+                return cb();
+            }
         }
         noteIpFail(peer);
         log('auth failed from ' + peer);
         var t = setTimeout(function () {
+            if (!resAlive(res)) return;
             sendText(res, 401, 'Invalid credentials', {
                 'WWW-Authenticate': 'Basic realm="Vetro USB WebDAV"'
             });
@@ -610,8 +682,8 @@ module.exports = function (ctx) {
 
     function buildPropResponse(href, name, st, lockRec, want) {
         var isDir = st.isDirectory();
-        var mtime = st.mtime instanceof Date ? st.mtime : new Date(st.mtime);
-        var ctime = st.birthtime instanceof Date ? st.birthtime : mtime;
+        var mtime = safeDate(st.mtime);
+        var ctime = safeDate(st.birthtime, mtime);
         var props = [];
         if (!want || want.displayname) props.push('<D:displayname>' + xmlEsc(name) + '</D:displayname>');
         if (!want || want.resourcetype) props.push(isDir ? '<D:resourcetype><D:collection/></D:resourcetype>' : '<D:resourcetype/>');
@@ -737,6 +809,7 @@ module.exports = function (ctx) {
                 fs.stat(safe, function (err, st) {
                     if (err) { log('404 PROPFIND ' + davPath); return sendText(res, 404, 'Not found'); }
                     var isDir = st.isDirectory();
+                    if (!resAlive(res)) return;
                     res.writeHead(207, {
                         'Content-Type': 'application/xml; charset=utf-8',
                         'DAV': cfg.enableLocks ? '1, 2' : '1'
@@ -745,21 +818,25 @@ module.exports = function (ctx) {
                     var selfName = davPath === '/' ? 'USB' : path.basename(safe);
                     var selfLine = buildPropResponse(joinDavHref(hrefPrefix, davPath, isDir), selfName, st, getLock(davPath), want);
                     if (!isDir || depthRaw === '0') {
-                        res.end(head + selfLine + '</D:multistatus>');
+                        try { res.end(head + selfLine + '</D:multistatus>'); } catch (e) {}
                         return;
                     }
-                    res.write(head + selfLine);
+                    try { res.write(head + selfLine); } catch (e) { return; }
                     fs.readdir(safe, function (e2, names) {
-                        if (e2 || !names) { res.end('</D:multistatus>'); return; }
+                        if (e2 || !names) { if (resAlive(res)) try { res.end('</D:multistatus>'); } catch (e) {} return; }
                         names.sort();
                         if (names.length > LIST_CAP) names = names.slice(0, LIST_CAP);
                         var at = 0;
                         var aborted = false;
                         res.on('close', function () { aborted = true; });
+                        function endXml() {
+                            if (aborted || !resAlive(res)) return;
+                            try { res.end('</D:multistatus>'); } catch (e) { aborted = true; }
+                        }
                         function next() {
-                            if (aborted) return;
+                            if (aborted || !resAlive(res)) return;
                             if (at >= names.length) {
-                                res.end('</D:multistatus>');
+                                endXml();
                                 return;
                             }
                             var name = names[at++];
@@ -781,11 +858,15 @@ module.exports = function (ctx) {
                             });
                         }
                         function emitChild(name, cst) {
-                            if (aborted) return;
+                            if (aborted || !resAlive(res)) return;
                             var childDav = (davPath === '/' ? '' : davPath) + '/' + name;
                             var chunk = buildPropResponse(joinDavHref(hrefPrefix, childDav, cst.isDirectory()), name, cst, getLock(childDav), want);
-                            if (res.write(chunk)) next();
-                            else res.once('drain', next);
+                            try {
+                                if (res.write(chunk)) next();
+                                else res.once('drain', next);
+                            } catch (e) {
+                                aborted = true;
+                            }
                         }
                         next();
                     });
@@ -833,6 +914,7 @@ module.exports = function (ctx) {
     }
 
     function streamHtmlDir(res, safe, davPath, hrefPrefix, root) {
+        if (!resAlive(res)) return;
         res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',
             'Cache-Control': 'no-store'
@@ -847,16 +929,20 @@ module.exports = function (ctx) {
             var parentDav = davPath.slice(0, davPath.lastIndexOf('/')) || '/';
             head += '<tr><td><a href="' + xmlEsc(joinDavHref(hrefPrefix, parentDav, true)) + '">../</a></td><td class="sz">-</td></tr>';
         }
-        res.write(head);
+        try { res.write(head); } catch (e) { return; }
         fs.readdir(safe, function (e2, names) {
-            if (e2 || !names) { res.end('</tbody></table></body></html>'); return; }
+            if (e2 || !names) { if (resAlive(res)) try { res.end('</tbody></table></body></html>'); } catch (e) {} return; }
             names.sort();
             if (names.length > LIST_CAP) names = names.slice(0, LIST_CAP);
             var at = 0, aborted = false;
             res.on('close', function () { aborted = true; });
+            function endHtml() {
+                if (aborted || !resAlive(res)) return;
+                try { res.end('</tbody></table></body></html>'); } catch (e) { aborted = true; }
+            }
             function next() {
-                if (aborted) return;
-                if (at >= names.length) { res.end('</tbody></table></body></html>'); return; }
+                if (aborted || !resAlive(res)) return;
+                if (at >= names.length) { endHtml(); return; }
                 var name = names[at++];
                 var childFull = path.join(safe, name);
                 fs.lstat(childFull, function (e3, lst) {
@@ -876,14 +962,18 @@ module.exports = function (ctx) {
                 });
             }
             function emit(name, cst) {
-                if (aborted) return;
+                if (aborted || !resAlive(res)) return;
                 var isDir = cst.isDirectory();
                 var childDav = (davPath === '/' ? '' : davPath) + '/' + name;
                 var row = '<tr><td><a href="' + xmlEsc(joinDavHref(hrefPrefix, childDav, isDir)) + '">' +
                     xmlEsc(name + (isDir ? '/' : '')) + '</a></td><td class="sz">' +
                     (isDir ? '-' : String(cst.size)) + '</td></tr>\n';
-                if (res.write(row)) next();
-                else res.once('drain', next);
+                try {
+                    if (res.write(row)) next();
+                    else res.once('drain', next);
+                } catch (e) {
+                    aborted = true;
+                }
             }
             next();
         });
@@ -909,8 +999,10 @@ module.exports = function (ctx) {
                     if (isHead) return sendEmpty(res, 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(info, 'utf8') });
                     return sendText(res, 200, info);
                 }
+                if (!st.isFile()) return sendText(res, 403, 'Not a regular file');
                 var rng = parseRange(req.headers && req.headers.range, st.size);
                 if (rng === 'UNSATISFIABLE') {
+                    if (!resAlive(res)) return;
                     res.writeHead(416, {
                         'Content-Range': 'bytes */' + st.size,
                         'Accept-Ranges': 'bytes'
@@ -920,7 +1012,7 @@ module.exports = function (ctx) {
                 }
                 var headers = {
                     'Content-Type': mimeOf(safe),
-                    'Last-Modified': st.mtime.toUTCString(),
+                    'Last-Modified': safeDate(st.mtime).toUTCString(),
                     'ETag': etagOf(st),
                     'Accept-Ranges': cfg.enableRange ? 'bytes' : 'none'
                 };
@@ -935,6 +1027,7 @@ module.exports = function (ctx) {
                 } else {
                     headers['Content-Length'] = String(st.size);
                 }
+                if (!resAlive(res)) return;
                 res.writeHead(statusCode, headers);
                 if (isHead) { res.end(); return; }
                 if (st.size === 0) { res.end(); return; }
@@ -956,35 +1049,48 @@ module.exports = function (ctx) {
     function preflightPut(req, res, davPath, root, cb) {
         if (cfg.readOnly) { sendText(res, 403, 'Read-only server'); return; }
         if (davPath === '/') { sendText(res, 405, 'Cannot overwrite root'); return; }
+        if (req.headers && req.headers['content-range']) { sendText(res, 501, 'Content-Range on PUT is not supported'); return; }
         if (lockDenied(req, davPath)) { sendText(res, 423, 'Resource is locked'); return; }
         var full = resolveDav(root, davPath);
         if (!full) { sendText(res, 404, 'Not found'); return; }
         safePath(root, full, function (safe) {
             if (!safe) { sendText(res, 409, 'Parent directory missing or path unsafe'); return; }
-            fs.stat(safe, function (err, st) {
+            fs.lstat(safe, function (err, st) {
+                if (!err && st.isSymbolicLink && st.isSymbolicLink()) { sendText(res, 403, 'Refusing to overwrite symlink'); return; }
                 if (!err && st.isDirectory()) { sendText(res, 405, 'Target is a directory'); return; }
                 cb(safe, !!err);
             });
-        });
+        }, { noSymlink: true, noRootTarget: true });
     }
 
     function streamPut(req, res, safe, isNew) {
         var ws = fs.createWriteStream(safe, { highWaterMark: hwmBytes() });
         var done = false;
+        var reqEnded = false;
+        var aborted = false;
         function fin(code, msg) {
             if (done) return;
             done = true;
             if (code >= 400) {
-                try { ws.destroy(); } catch (e) {}
+                try { req.unpipe(ws); } catch (e) {}
+                try { ws.destroy(); } catch (e2) {}
+                if (isNew) { try { fs.unlink(safe, noop); } catch (e3) {} }
                 sendText(res, code, msg);
                 return;
             }
             sendEmpty(res, code);
         }
         ws.on('error', function () { fin(500, 'Write failed'); });
-        ws.on('finish', function () { fin(isNew ? 201 : 204); });
-        req.on('aborted', function () { fin(499, 'Upload aborted'); });
-        req.on('error', function () { fin(400, 'Upload read error'); });
+        ws.on('finish', function () {
+            if (aborted || (!reqEnded && req.complete === false)) return fin(400, 'Upload aborted');
+            fin(isNew ? 201 : 204);
+        });
+        req.on('end', function () { reqEnded = true; });
+        req.on('aborted', function () { aborted = true; fin(400, 'Upload aborted'); });
+        req.on('close', function () {
+            if (!reqEnded && !aborted) { aborted = true; fin(400, 'Upload aborted'); }
+        });
+        req.on('error', function () { aborted = true; fin(400, 'Upload read error'); });
         req.pipe(ws);
     }
 
@@ -1019,10 +1125,10 @@ module.exports = function (ctx) {
             if (!safe) return sendText(res, 404, 'Not found');
             rmTree(safe, root, function (err) {
                 if (err) return sendText(res, err.code === 'ENOENT' ? 404 : 500, 'Delete failed');
-                delete locks[davPath];
+                clearLocksUnder(davPath);
                 sendEmpty(res, 204);
             });
-        });
+        }, { unlinkSymlink: true, noRootTarget: true });
     }
 
     function handleCopyOrMove(req, res, davPath, root, isMove) {
@@ -1036,31 +1142,36 @@ module.exports = function (ctx) {
             if (!destDav || destDav === '/') return sendText(res, 400, 'Invalid Destination header');
             if (destDav === davPath) return sendText(res, 403, 'Source and destination are identical');
             if (destDav.indexOf(davPath + '/') === 0) return sendText(res, 403, 'Cannot move/copy into a child of itself');
+            if (davPath.indexOf(destDav + '/') === 0) return sendText(res, 403, 'Cannot overwrite an ancestor of the source');
             if (lockDenied(req, destDav)) return sendText(res, 423, 'Destination is locked');
             var overwrite = String((req.headers && req.headers.overwrite) || 'T').toUpperCase() !== 'F';
             var srcFull = resolveDav(root, davPath);
             var dstFull = resolveDav(root, destDav);
             safePath(root, srcFull, function (srcSafe) {
                 if (!srcSafe) return sendText(res, 404, 'Source not found');
-                fs.stat(srcSafe, function (eSrc) {
+                fs.lstat(srcSafe, function (eSrc) {
                     if (eSrc) return sendText(res, 404, 'Source not found');
                     safePath(root, dstFull, function (dstSafe) {
                         if (!dstSafe || dstSafe === root) return sendText(res, 409, 'Invalid destination');
-                        fs.stat(dstSafe, function (eDst) {
+                        if (srcSafe === dstSafe) return sendText(res, 403, 'Source and destination are identical');
+                        if (dstSafe.indexOf(srcSafe + '/') === 0 || srcSafe.indexOf(dstSafe + '/') === 0) {
+                            return sendText(res, 403, 'Source and destination overlap');
+                        }
+                        fs.lstat(dstSafe, function (eDst) {
                             var existed = !eDst;
                             if (existed && !overwrite) return sendText(res, 412, 'Destination exists');
                             function proceed() {
                                 if (isMove) {
                                     fs.rename(srcSafe, dstSafe, function (rErr) {
                                         if (!rErr) {
-                                            delete locks[davPath];
+                                            clearLocksUnder(davPath);
                                             return sendEmpty(res, existed ? 204 : 201);
                                         }
                                         if (rErr.code !== 'EXDEV') return sendText(res, 500, 'Move failed');
                                         copyTree(srcSafe, dstSafe, root, function (cErr) {
                                             if (cErr) return sendText(res, 500, 'Move copy failed');
                                             rmTree(srcSafe, root, function () {
-                                                delete locks[davPath];
+                                                clearLocksUnder(davPath);
                                                 sendEmpty(res, existed ? 204 : 201);
                                             });
                                         });
@@ -1081,9 +1192,9 @@ module.exports = function (ctx) {
                                 proceed();
                             }
                         });
-                    });
+                    }, { noSymlink: true, noRootTarget: true });
                 });
-            });
+            }, { noRootTarget: true });
         });
     }
 
@@ -1132,41 +1243,47 @@ module.exports = function (ctx) {
         sendEmpty(res, 204);
     }
 
-    function onRequest(req, res) {
-        checkAuth(req, res, function () {
-            var method = String(req.method || 'GET').toUpperCase();
-            if (method === 'OPTIONS') return handleOptions(req, res);
-            var rawDavPath = decodeDavPath(req.url);
-            if (!rawDavPath) return sendText(res, 400, 'Invalid path');
-            getRoot(false, function (root) {
-                if (!root) { log('503 ' + method + ' ' + rawDavPath + ' (no USB)'); return sendText(res, 503, 'No USB drive found'); }
-                resolveVirtualDav(root, rawDavPath, function (davPath, hrefPrefix) {
-                    if (method === 'PROPFIND') return handlePropfind(req, res, davPath, root, hrefPrefix);
-                    if (method === 'PROPPATCH') return handleProppatch(req, res, davPath, root, hrefPrefix);
-                    if (method === 'GET') return handleGetOrHead(req, res, davPath, root, false, hrefPrefix);
-                    if (method === 'HEAD') return handleGetOrHead(req, res, davPath, root, true, hrefPrefix);
-                    if (method === 'PUT') {
-                        preflightPut(req, res, davPath, root, function (safe, isNew) {
-                            streamPut(req, res, safe, isNew);
-                        });
-                        return;
-                    }
-                    if (method === 'MKCOL') return handleMkcol(req, res, davPath, root);
-                    if (method === 'DELETE') return handleDelete(req, res, davPath, root);
-                    if (method === 'COPY') return handleCopyOrMove(req, res, davPath, root, false);
-                    if (method === 'MOVE') return handleCopyOrMove(req, res, davPath, root, true);
-                    if (method === 'LOCK') return handleLock(req, res, davPath, root);
-                    if (method === 'UNLOCK') return handleUnlock(req, res, davPath);
-                    sendText(res, 405, 'Method not allowed');
-                });
+    function dispatchAuthed(req, res) {
+        var method = String(req.method || 'GET').toUpperCase();
+        if (method === 'OPTIONS') return handleOptions(req, res);
+        var rawDavPath = decodeDavPath(req.url);
+        if (!rawDavPath) return sendText(res, 400, 'Invalid path');
+        getRoot(false, function (root) {
+            if (!root) { log('503 ' + method + ' ' + rawDavPath + ' (no USB)'); return sendText(res, 503, 'No USB drive found'); }
+            resolveVirtualDav(root, rawDavPath, function (davPath, hrefPrefix) {
+                if (method === 'PROPFIND') return handlePropfind(req, res, davPath, root, hrefPrefix);
+                if (method === 'PROPPATCH') return handleProppatch(req, res, davPath, root, hrefPrefix);
+                if (method === 'GET') return handleGetOrHead(req, res, davPath, root, false, hrefPrefix);
+                if (method === 'HEAD') return handleGetOrHead(req, res, davPath, root, true, hrefPrefix);
+                if (method === 'PUT') {
+                    preflightPut(req, res, davPath, root, function (safe, isNew) {
+                        streamPut(req, res, safe, isNew);
+                    });
+                    return;
+                }
+                if (method === 'MKCOL') return handleMkcol(req, res, davPath, root);
+                if (method === 'DELETE') return handleDelete(req, res, davPath, root);
+                if (method === 'COPY') return handleCopyOrMove(req, res, davPath, root, false);
+                if (method === 'MOVE') return handleCopyOrMove(req, res, davPath, root, true);
+                if (method === 'LOCK') return handleLock(req, res, davPath, root);
+                if (method === 'UNLOCK') return handleUnlock(req, res, davPath);
+                sendText(res, 405, 'Method not allowed');
             });
         });
     }
 
+    function onRequest(req, res) {
+        req.on('error', noop);
+        res.on('error', noop);
+        checkAuth(req, res, function () { dispatchAuthed(req, res); });
+    }
+
     function onCheckContinue(req, res) {
+        req.on('error', noop);
+        res.on('error', noop);
         checkAuth(req, res, function () {
             var method = String(req.method || '').toUpperCase();
-            if (method !== 'PUT') { res.writeContinue(); onRequest(req, res); return; }
+            if (method !== 'PUT') { res.writeContinue(); dispatchAuthed(req, res); return; }
             var rawDavPath = decodeDavPath(req.url);
             if (!rawDavPath) return sendText(res, 400, 'Invalid path');
             getRoot(false, function (root) {
@@ -1188,6 +1305,7 @@ module.exports = function (ctx) {
             clearTimeout(retryTimer);
             retryTimer = null;
         }
+        listening = false;
         var old = server;
         server = null;
         var live = activeSockets.slice();
@@ -1218,27 +1336,22 @@ module.exports = function (ctx) {
         startSeq += 1;
         var seq = startSeq;
         cfg = mixConfig(ctx.config.get());
+        clearAuthCache();
         boundPort = cfg.port;
         lastError = null;
         startedAt = Date.now();
         var told = false;
         function fin(err) { if (told) return; told = true; if (cb) cb(err || null); }
 
-        var candidates = [cfg.port];
-        for (var p = 1; p <= 10; p++) {
-            if (cfg.port + p <= 65535) candidates.push(cfg.port + p);
-        }
-        candidates.push(0);
-
-        function tryListen(idx, retriesLeft) {
+        function tryListen(retriesLeft) {
             if (seq !== startSeq) return fin(null);
-            var tryPort = candidates[idx];
             var s = http.createServer(onRequest);
             server = s;
             s.maxConnections = cfg.maxClients;
             if (typeof s.keepAliveTimeout === 'number') s.keepAliveTimeout = 15000;
             s.on('checkContinue', onCheckContinue);
             s.on('connection', function (sock) {
+                sock.on('error', function () { try { sock.destroy(); } catch (e) {} });
                 activeSockets.push(sock);
                 var idleMs = cfg.idleSec * 1000;
                 if (idleMs > 0) sock.setTimeout(idleMs);
@@ -1252,36 +1365,29 @@ module.exports = function (ctx) {
             s.on('error', function (e) {
                 if (settled) return;
                 settled = true;
+                listening = false;
                 if (server === s) server = null;
                 try { s.close(); } catch (ce) {}
                 var code = e && e.code ? e.code : (e && e.message ? e.message : 'error');
-                if (code === 'EADDRINUSE' && seq === startSeq) {
-                    if (retriesLeft > 0) {
-                        retryTimer = setTimeout(function () { retryTimer = null; tryListen(idx, retriesLeft - 1); }, 150);
-                        return;
-                    }
-                    if (idx + 1 < candidates.length) {
-                        tryListen(idx + 1, 0);
-                        return;
-                    }
+                if (code === 'EADDRINUSE' && seq === startSeq && retriesLeft > 0) {
+                    retryTimer = setTimeout(function () {
+                        retryTimer = null;
+                        tryListen(retriesLeft - 1);
+                    }, 250);
+                    return;
                 }
                 lastError = 'listen: ' + code;
                 log(lastError);
                 fin(lastError);
             });
-            s.listen(tryPort, '0.0.0.0', function () {
+            s.listen(cfg.port, '0.0.0.0', function () {
                 if (settled) return;
                 settled = true;
                 if (seq !== startSeq) { try { s.close(); } catch (ce) {} return fin(null); }
-                var addr = null;
-                try { addr = s.address(); } catch (ae) {}
-                boundPort = (addr && addr.port) ? addr.port : tryPort;
+                boundPort = cfg.port;
+                listening = true;
                 lastError = null;
-                if (boundPort !== cfg.port) {
-                    log('port ' + cfg.port + ' busy (EADDRINUSE), listening on fallback port ' + boundPort);
-                } else {
-                    log('listening on port ' + boundPort);
-                }
+                log('listening on port ' + boundPort);
                 fin(null);
             });
         }
@@ -1289,7 +1395,7 @@ module.exports = function (ctx) {
         closeServerAndSockets(function () {
             if (seq !== startSeq) return fin(null);
             getRoot(true, function () {});
-            tryListen(0, 2);
+            tryListen(3);
         });
     }
 
@@ -1303,11 +1409,10 @@ module.exports = function (ctx) {
 
     function status() {
         var st = {
-            state: lastError ? 'error' : 'listening',
+            state: lastError ? 'error' : (listening ? 'listening' : 'stopped'),
             user: cfg.user,
             ip: detectTvIp(),
-            port: boundPort,
-            requestedPort: cfg.port,
+            port: boundPort || cfg.port,
             readOnly: cfg.readOnly === true,
             defaultCreds: cfg.user === 'tv' && !cfg.pwHash && String(cfg.password) === 'tv',
             root: rootCache,
@@ -1333,6 +1438,7 @@ module.exports = function (ctx) {
     // ---- Vetro dashboard tab ------------------------------------------------
 
     function sendJson(res, code, obj) {
+        if (!resAlive(res)) return;
         res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(obj));
     }
@@ -1347,18 +1453,23 @@ module.exports = function (ctx) {
     }
 
     function readBody(req, cb) {
+        if (req && req.body !== undefined && req.body !== null) {
+            var b = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+            return cb(null, b);
+        }
         var body = '';
         var dec = new StringDecoder('utf8');
         var done = false;
         function finish(err) { if (done) return; done = true; cb(err || null, err ? null : body); }
         req.on('data', function (d) {
+            if (done) return;
             body += dec.write(d);
             if (body.length > 100000) {
                 try { if (req.destroy) req.destroy(); else if (req.socket) req.socket.destroy(); } catch (e) {}
                 finish('Body too large');
             }
         });
-        req.on('end', function () { finish(null); });
+        req.on('end', function () { if (done) return; body += dec.end(); finish(null); });
         req.on('error', function () { finish('Read error'); });
     }
 
@@ -1368,17 +1479,23 @@ module.exports = function (ctx) {
         if (!p || typeof p !== 'object' || Array.isArray(p)) return sendJson(res, 400, { ok: false, error: 'Send a JSON object' });
         var src = {}, k;
         for (k in cfg) { if (cfg.hasOwnProperty(k)) src[k] = cfg[k]; }
+        if (p.password !== undefined && typeof p.password !== 'string') {
+            return sendJson(res, 400, { ok: false, error: 'Password must be a string' });
+        }
         if (typeof p.password === 'string' && !p.password) delete p.password;
         if (typeof p.password === 'string' && p.password &&
-            (p.password.length < 4 || p.password.length > 64 || /[\u0000-\u001f\u007f]/.test(p.password))) {
-            return sendJson(res, 400, { ok: false, error: 'Password must be 4 to 64 characters without control characters' });
+            (p.password.length < 2 || p.password.length > 64 || /[\u0000-\u001f\u007f]/.test(p.password))) {
+            return sendJson(res, 400, { ok: false, error: 'Password must be 2 to 64 characters without control characters' });
         }
         if (p.user !== undefined && !/^[A-Za-z0-9._-]{1,32}$/.test(String(p.user))) {
             return sendJson(res, 400, { ok: false, error: 'User must be 1 to 32 letters, digits, dot, dash or underscore' });
         }
-        if (p.root !== undefined && p.root !== '' && p.root !== 'auto') {
-            var rerr = rootPathError(String(p.root).trim());
-            if (rerr) return sendJson(res, 400, { ok: false, error: rerr });
+        if (p.root !== undefined) {
+            var trimRoot = String(p.root).trim().replace(/\/+$/, '') || 'auto';
+            if (trimRoot !== 'auto') {
+                var rerr = rootPathError(trimRoot);
+                if (rerr) return sendJson(res, 400, { ok: false, error: rerr });
+            }
         }
         for (k in p) {
             if (!DEFAULTS.hasOwnProperty(k)) continue;
@@ -1393,6 +1510,10 @@ module.exports = function (ctx) {
                 continue;
             }
             if (k === 'pwSalt' || k === 'pwHash') continue;
+            if (k === 'root') {
+                src.root = String(p.root).trim().replace(/\/+$/, '') || 'auto';
+                continue;
+            }
             src[k] = p[k];
         }
         if (!src.pwHash && src.password && String(src.password) !== DEFAULTS.password) {
@@ -1402,29 +1523,29 @@ module.exports = function (ctx) {
             delete src.password;
         }
         var next = mixConfig(src);
-        var portChanged = next.port !== cfg.port;
+        var portChanged = next.port !== boundPort;
         var maxChanged = next.maxClients !== cfg.maxClients;
         var rootChanged = String(next.root) !== String(cfg.root);
         try {
-            ctx.config.set(next);
+            if (ctx && ctx.config && typeof ctx.config.set === 'function') {
+                ctx.config.set(next);
+            }
         } catch (e) {
             return sendJson(res, 500, { ok: false, error: 'Could not save config: ' + (e && e.message ? e.message : e) });
         }
         cfg = next;
+        clearAuthCache();
+        if (!cfg.enableLocks) locks = Object.create(null);
         if (server && maxChanged) server.maxConnections = cfg.maxClients;
         if (rootChanged) {
             rootCache = null;
             if (cfg.root && cfg.root !== 'auto') resolveRoot(cfg.root, function (r) { if (r) rootCache = r; });
         }
         log('settings saved' + (portChanged ? ' (port ' + cfg.port + ')' : ''));
-        if (portChanged) {
-            start(function (err) {
-                if (err) return sendJson(res, 200, { ok: false, error: 'Saved, but port ' + cfg.port + ' did not open: ' + err, config: publicCfg() });
-                sendJson(res, 200, { ok: true, restarted: true, port: boundPort, requestedPort: cfg.port, fallback: boundPort !== cfg.port, config: publicCfg() });
-            });
-            return;
-        }
-        sendJson(res, 200, { ok: true, config: publicCfg() });
+        start(function (err) {
+            if (err) return sendJson(res, 200, { ok: false, error: 'Saved, but port ' + cfg.port + ' did not open: ' + err, config: publicCfg() });
+            sendJson(res, 200, { ok: true, restarted: true, port: boundPort, config: publicCfg() });
+        });
     }
 
     function uiPage(res, isHead) {
@@ -1453,7 +1574,7 @@ module.exports = function (ctx) {
             '<tr><td>User</td><td><input id="user" size="16"></td></tr>',
             '<tr><td>Password</td><td><input id="password" type="password" size="16" placeholder="(unchanged)"></td></tr>',
             '<tr><td></td><td><span id="pwnote" class="small"></span></td></tr>',
-            '<tr><td>Port</td><td><input id="port" size="6"> <span class="small">changing it restarts WebDAV</span></td></tr>',
+            '<tr><td>Port</td><td><input id="port" size="6"> <span class="small">WebDAV listening port</span></td></tr>',
             '<tr><td>Root path</td><td><input id="root" size="34"> <button type="button" id="usb">Detect USB</button></td></tr>',
             '<tr><td>Read-only</td><td><input type="checkbox" id="readOnly"></td></tr>',
             '<tr><td>Max clients</td><td><input id="maxClients" size="4"></td></tr>',
@@ -1462,7 +1583,7 @@ module.exports = function (ctx) {
             '<tr><td>Lock TTL, s</td><td><input id="lockTtlSec" size="6"> <span class="small">Finder / Explorer write locks</span></td></tr>',
             '<tr><td>Enable LOCK/UNLOCK</td><td><input type="checkbox" id="enableLocks"></td></tr>',
             '<tr><td>Enable Range seeking</td><td><input type="checkbox" id="enableRange"></td></tr>',
-            '</table><p><button type="submit">Save</button> <button type="button" id="restart">Restart WebDAV</button> <span id="msg"></span></p></form>',
+            '</table><p><button type="button" id="save">Save</button> <button type="button" id="restart">Restart WebDAV</button> <span id="msg"></span></p></form>',
             '<h3>Recent events</h3>',
             '<div id="events" class="small">loading...</div>',
             '<h3>Connect</h3>',
@@ -1480,8 +1601,7 @@ module.exports = function (ctx) {
             'document.getElementById("davNetUse").textContent="net use Z: http://"+h+":"+p+" /user:"+((s&&s.user)||"tv")+" YOUR_PASSWORD";',
             'document.getElementById("davHostPort").textContent=h+":"+p;',
             'if(!s||s.error){el.textContent=s&&s.error?("Error: "+s.error):"no status";if(s&&s.events&&s.events.length)ev.textContent=s.events.join("\\n");return}',
-            'var fb=(s.requestedPort&&s.port&&s.requestedPort!==s.port)?(" (fallback from "+s.requestedPort+")"):"";',
-            'el.textContent=u+" · port "+s.port+fb+" · user "+s.user+(s.defaultCreds?" (default credentials)":"")+" · sockets "+s.clients+" · locks "+s.locks+" · buf "+s.streamHwmKb+" KiB · root "+(s.root||"none")+" · up "+s.uptimeSec+"s";',
+            'el.textContent=u+" · port "+s.port+" · user "+s.user+(s.defaultCreds?" (default credentials)":"")+" · sockets "+s.clients+" · locks "+s.locks+" · buf "+s.streamHwmKb+" KiB · root "+(s.root||"none")+" · up "+s.uptimeSec+"s";',
             'el.textContent+=" · mounts: "+(s.usb&&s.usb.length?s.usb.join(", "):"none");',
             'ev.textContent=s.events&&s.events.length?s.events.join("\\n"):"nothing yet"}',
             'function fill(c){FIELDS.forEach(function(id){var el=document.getElementById(id);if(!el)return;if(id==="password"){el.value="";return}el.value=c[id]!==undefined?c[id]:""});',
@@ -1499,28 +1619,32 @@ module.exports = function (ctx) {
             'btn.disabled=true;m.textContent="Restarting...";',
             'fetch("restart",{method:"POST",headers:{"Content-Type":"text/plain"},body:""})',
             '.then(function(r){return r.json()}).then(function(r){btn.disabled=false;',
-            'if(r&&r.ok){m.textContent=r.fallback?("Restarted on fallback port "+r.port+" ("+r.requestedPort+" was busy)."):("Restarted on port "+r.port+".");refreshAll()}',
+            'if(r&&r.ok){m.textContent="Restarted on port "+r.port+".";refreshAll()}',
             'else{m.textContent="Error: "+(r&&r.error?r.error:"unknown");refreshAll()}})',
             '.catch(function(e){btn.disabled=false;m.textContent="Error: "+String(e)})};',
-            'document.getElementById("f").onsubmit=function(ev){ev.preventDefault();',
-            'var o={};FIELDS.forEach(function(id){o[id]=document.getElementById(id).value});',
+            'function submitSave(){var btn=document.getElementById("save");var m=document.getElementById("msg");',
+            'btn.disabled=true;m.textContent="Saving...";',
+            'var o={};FIELDS.forEach(function(id){var el=document.getElementById(id);if(el)o[id]=el.value});',
             'o.readOnly=document.getElementById("readOnly").checked;',
             'o.enableLocks=document.getElementById("enableLocks").checked;',
             'o.enableRange=document.getElementById("enableRange").checked;',
-            'fetch("settings",{method:"POST",headers:{"Content-Type":"text/plain"},body:JSON.stringify(o)})',
-            '.then(function(r){return r.json()}).then(function(r){var m=document.getElementById("msg");',
-            'if(r&&r.ok){m.textContent=r.restarted?(r.fallback?("Saved - listening on fallback port "+r.port+" ("+r.requestedPort+" was busy)."):("Saved - WebDAV restarted on port "+r.port+".")):"Saved.";jget("settings",fill);refreshAll()}',
-            'else m.textContent="Error: "+(r&&r.error?r.error:"unknown")})',
-            '.catch(function(e){document.getElementById("msg").textContent="Error: "+String(e)});return false};',
+            'fetch("settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(o)})',
+            '.then(function(r){return r.json()}).then(function(r){btn.disabled=false;',
+            'if(r&&r.ok){m.textContent="Saved (port "+(r.port||document.getElementById("port").value)+").";jget("settings",fill);refreshAll()}',
+            'else{m.textContent="Error: "+(r&&r.error?r.error:"unknown");refreshAll()}})',
+            '.catch(function(e){btn.disabled=false;m.textContent="Error: "+String(e)})};',
+            'document.getElementById("save").onclick=submitSave;',
+            'document.getElementById("f").onsubmit=function(ev){ev.preventDefault();submitSave();return false};',
             '</script></body></html>'
         ].join('\n');
+        if (!resAlive(res)) return;
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html, 'utf8'), 'Cache-Control': 'no-store' });
         if (isHead) res.end(); else res.end(html);
     }
 
     function route(req, res, sub) {
         try {
-            sub = String(sub || '').replace(/\?.*$/, '').replace(/^\/+|\/+$/g, '');
+            sub = String(sub || '').replace(/\?.*$/, '').replace(/^\/+|\/+$/g, '').replace(/^ui\//, '');
             if ((sub === 'ui' || sub === '') && (req.method === 'GET' || req.method === 'HEAD')) { uiPage(res, req.method === 'HEAD'); return true; }
             if (sub === 'status') {
                 if (req.method !== 'GET') { sendJson(res, 405, { error: 'GET only' }); return true; }
@@ -1531,8 +1655,8 @@ module.exports = function (ctx) {
                 if (req.method !== 'POST') { sendJson(res, 405, { error: 'POST only' }); return true; }
                 log('restart requested');
                 start(function (err) {
-                    if (err) return sendJson(res, 200, { ok: false, error: err, port: boundPort, requestedPort: cfg.port });
-                    sendJson(res, 200, { ok: true, port: boundPort, requestedPort: cfg.port, fallback: boundPort !== cfg.port });
+                    if (err) return sendJson(res, 200, { ok: false, error: err, port: boundPort });
+                    sendJson(res, 200, { ok: true, port: boundPort });
                 });
                 return true;
             }
