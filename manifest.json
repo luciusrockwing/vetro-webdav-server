@@ -1,7 +1,7 @@
 {
   "id": "webdav-server",
   "name": "USB WebDAV Server",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "apiVersion": 1,
   "permissions": [],
   "author": "Vetro Community",
