@@ -1,0 +1,13 @@
+{
+  "id": "webdav-server",
+  "name": "USB WebDAV Server",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "permissions": [],
+  "author": "Vetro Community",
+  "description": "Low-RAM WebDAV server for the TV USB drive. Pure Node HTTP + FS streams, PBKDF2 password hash, HTTP Range seeking, Finder/Explorer LOCK support, and /proc/mounts USB auto-detection.",
+  "main": "index.js",
+  "ui": {
+    "label": "WebDAV"
+  }
+}
