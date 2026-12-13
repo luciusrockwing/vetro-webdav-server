@@ -161,6 +161,40 @@ export default function ConfigureView({
                   </p>
                 )}
               </div>
+
+              <div className="sm:col-span-2">
+                <div className="flex items-baseline justify-between gap-2">
+                  <label
+                    htmlFor="cfg-description"
+                    className="block text-xs font-medium text-[#0F172A]"
+                  >
+                    Manifest Description
+                  </label>
+                  <span
+                    className={`font-mono text-[11px] tabular-nums ${
+                      config.description.trim().length > 160
+                        ? 'font-medium text-[#DC2626]'
+                        : 'text-[#64748B]'
+                    }`}
+                  >
+                    {config.description.trim().length}/160 chars
+                  </span>
+                </div>
+                <input
+                  id="cfg-description"
+                  type="text"
+                  maxLength={160}
+                  value={config.description}
+                  onChange={(e) => onChange('description', e.target.value)}
+                  className="mt-1.5 h-10 w-full rounded-lg border border-[#E2E8F0] bg-white px-3 text-sm text-[#0F172A] focus:border-[#2563EB] focus:outline-none"
+                />
+                {errFor('description') && (
+                  <p className="mt-1 flex items-center gap-1.5 text-xs text-[#DC2626]">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{errFor('description')}</span>
+                  </p>
+                )}
+              </div>
             </div>
           </div>
 

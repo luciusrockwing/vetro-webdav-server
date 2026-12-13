@@ -161,7 +161,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const tag = String(body.tag || 'v0.1.0').trim();
+  const tag = String(body.tag || 'v0.1.3').trim();
   if (!TAG_RE.test(tag)) {
     return NextResponse.json(
       { ok: false, error: 'Release tag may only contain letters, digits, dots, underscores, and hyphens.' },
@@ -170,7 +170,7 @@ export async function POST(req: NextRequest) {
   }
 
   const bundleFilename = String(
-    body.bundleFilename || 'webdav-server-0.1.0.vplugin'
+    body.bundleFilename || 'webdav-server-0.1.3.vplugin'
   ).trim();
   if (!BUNDLE_RE.test(bundleFilename)) {
     return NextResponse.json(
@@ -179,7 +179,13 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const vpluginText = typeof body.vpluginText === 'string' ? body.vpluginText : '';
+  const rawVpluginText =
+    typeof body.vpluginText === 'string' ? body.vpluginText : '';
+  const vpluginText = rawVpluginText
+    ? rawVpluginText.endsWith('\n')
+      ? rawVpluginText
+      : `${rawVpluginText}\n`
+    : '';
   const repoReadme = typeof body.repoReadme === 'string' ? body.repoReadme : '';
   const manifestJson =
     typeof body.manifestJson === 'string' ? body.manifestJson : '';

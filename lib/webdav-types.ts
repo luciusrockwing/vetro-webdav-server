@@ -62,11 +62,11 @@ export interface RamBudgetEstimate {
 export const DEFAULT_PLUGIN_CONFIG: WebDavPluginConfig = {
   id: 'webdav-server',
   name: 'USB WebDAV Server',
-  version: '0.1.0',
+  version: '0.1.3',
   author: 'Vetro Community',
   uiLabel: 'WebDAV',
   description:
-    'Low-RAM WebDAV server for the TV USB drive. Pure Node HTTP + FS streams, PBKDF2 password hash, HTTP Range seeking, Finder/Explorer LOCK support, and /proc/mounts USB auto-detection.',
+    'Low-RAM WebDAV server for the TV USB drive. Pure Node HTTP + FS streams, PBKDF2 hash, Range seeking, LOCK/UNLOCK, and /proc/mounts drive detection.',
   user: 'tv',
   password: 'tv',
   port: 8085,

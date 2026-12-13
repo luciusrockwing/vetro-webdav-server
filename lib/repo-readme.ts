@@ -5,7 +5,7 @@ export function generateRepoReadme(
   repoSlug = 'luciusrockwing/vetro-webdav-server'
 ): string {
   const id = cfg.id.trim() || 'webdav-server';
-  const version = cfg.version.trim() || '0.1.0';
+  const version = cfg.version.trim() || '0.1.3';
   const name = cfg.name.trim() || 'USB WebDAV Server';
   const uiLabel = cfg.uiLabel.trim() || 'WebDAV';
   const port = cfg.port || 8085;
@@ -48,7 +48,10 @@ Download the pre-packaged \`.vplugin\` bundle directly from GitHub Releases and 
 2. Open the Vetro dashboard in your browser and go to **Vetro Shards**.
 3. Enable **Developer mode** (required for installing local/unsigned \`.vplugin\` packages).
 4. Select **Add a plugin** -> **or from a file** and choose \`${bundleFile}\`.
-5. Switch **${name}** **ON**, then open the **${uiLabel}** tab to verify detected USB mounts and update your password.
+5. Switch **${name}** **ON** in Vetro Shards (required before opening its tab or connecting), then click the **${uiLabel}** tab in Vetro to view the TV's detected LAN URL (\`http://TV_IP:${port}/\`), check USB mounts, restart the server cleanly with **Restart WebDAV**, or update your password.
+
+> [!NOTE]
+> Vetro opens the plugin control panel inside its **${uiLabel}** tab via a session URL (\`/plugins/${id}/s/<token>/api/ui\`). Do not browse directly to \`/plugins/${id}/ui\` on Vetro's port; connect WebDAV clients directly to the TV IP and port shown in the **${uiLabel}** tab (if \`${port}\` is busy on the TV, the server retries and automatically falls back to the next free port).
 
 > [!WARNING]
 > Default initial credentials are \`${user}\` / \`${cfg.password || 'tv'}\` over plain HTTP on port \`${port}\`. Change the password in the **${uiLabel}** tab before using the share on a shared network, and toggle **Read-only** when only streaming media.
@@ -74,7 +77,7 @@ All options are configurable live from Vetro's **${uiLabel}** tab without editin
 | :--- | :--- |
 | \`OPTIONS\` | Advertises \`DAV: 1, 2\`, \`MS-Author-Via: DAV\`, and \`Accept-Ranges: bytes\` |
 | \`PROPFIND\` | Supports \`Depth: 0\` and \`Depth: 1\` via streaming chunked \`207 Multi-Status\` XML (\`Depth: infinity\` rejected with \`403\`) |
-| \`GET\` / \`HEAD\` | Streams files with \`ETag\`, \`Last-Modified\`, and \`206 Partial Content\` byte-range seeking |
+| \`GET\` / \`HEAD\` | Streams files with \`ETag\`, \`Last-Modified\`, and \`206 Partial Content\` byte-range seeking (plus HTML directory index in browsers) |
 | \`PUT\` | Handles \`Expect: 100-continue\` auth/path preflight and streams uploads directly to USB storage |
 | \`MKCOL\` / \`DELETE\` | Creates folders and safely removes files or directories without following external symlinks |
 | \`COPY\` / \`MOVE\` | Renames in-place or falls back to \`${hwm} KiB\` streamed copy + cleanup across mount boundaries |
@@ -86,10 +89,11 @@ All options are configurable live from Vetro's **${uiLabel}** tab without editin
 Replace \`TV_IP\` with your Samsung TV's local IP address (visible in TV Network Settings or the Vetro status banner):
 
 - **macOS Finder**: Press \`Cmd + K\` and connect to \`http://TV_IP:${port}/\`
-- **Windows Explorer / Command Prompt**:
+- **Windows Explorer / Command Prompt**: Map \`http://TV_IP:${port}/\` or \`\\\\TV_IP@${port}\\DavWWWRoot\` (virtual \`/DavWWWRoot\` share root is handled automatically):
   \`\`\`cmd
   net use Z: http://TV_IP:${port} /user:${user} YOUR_PASSWORD
   \`\`\`
+- **Browser**: Open \`http://TV_IP:${port}/\` and log in with \`${user}\` to browse/download files directly
 - **VLC / Kodi**: Add a WebDAV network source pointing to host \`TV_IP\`, port \`${port}\`, path \`/\`
 - **Verify with \`curl\`**:
   \`\`\`bash

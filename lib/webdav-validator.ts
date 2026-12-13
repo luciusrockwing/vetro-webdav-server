@@ -22,6 +22,8 @@ const BLOCKED_TOP = new Set([
   'tmp',
 ]);
 
+const RESERVED_IDS = new Set(['install', 'resume', 'developer', 'launcher', 'tuner']);
+
 export interface ConfigValidationError {
   field: keyof WebDavPluginConfig;
   message: string;
@@ -30,10 +32,40 @@ export interface ConfigValidationError {
 export function validateConfig(cfg: WebDavPluginConfig): ConfigValidationError[] {
   const errors: ConfigValidationError[] = [];
 
-  if (!/^[a-z0-9][a-z0-9-]{1,40}$/.test(cfg.id)) {
+  if (!/^[a-z][a-z0-9-]{1,31}$/.test(cfg.id) || RESERVED_IDS.has(cfg.id)) {
     errors.push({
       field: 'id',
-      message: 'Plugin ID must be 2–41 lowercase letters, digits, or hyphens.',
+      message: 'Plugin ID must be 2–32 chars (a-z, 0-9, -), start with a letter, and not use reserved Vetro names.',
+    });
+  }
+  if (!cfg.name.trim() || cfg.name.trim().length > 40) {
+    errors.push({
+      field: 'name',
+      message: 'Plugin name must be 1–40 characters.',
+    });
+  }
+  if (!/^\d+\.\d+\.\d+$/.test(cfg.version.trim()) || cfg.version.trim().length > 24) {
+    errors.push({
+      field: 'version',
+      message: 'Version must follow semver format (e.g. 0.1.0) and be at most 24 characters.',
+    });
+  }
+  if (!cfg.description.trim() || cfg.description.trim().length > 160) {
+    errors.push({
+      field: 'description',
+      message: 'Manifest description must be 1–160 characters (Vetro installer hard limit).',
+    });
+  }
+  if (cfg.author.trim().length > 60) {
+    errors.push({
+      field: 'author',
+      message: 'Author must be at most 60 characters.',
+    });
+  }
+  if (!cfg.uiLabel.trim() || cfg.uiLabel.trim().length > 24) {
+    errors.push({
+      field: 'uiLabel',
+      message: 'UI tab label must be 1–24 characters.',
     });
   }
   if (!/^[A-Za-z0-9._-]{1,32}$/.test(cfg.user)) {
@@ -115,22 +147,37 @@ export function runComplianceChecks(
   cfg: WebDavPluginConfig
 ): ComplianceCheckResult[] {
   const code = pkg.files['index.js'];
+  const readme = pkg.files['README.md'];
+  const totalBytes = new TextEncoder().encode(code).length + new TextEncoder().encode(readme).length;
   const checks: ComplianceCheckResult[] = [];
 
-  // 1. Vetro envelope check
+  // 1. Vetro envelope & manifest bounds check (mirrors app/service/plugin-host.js)
+  const m = pkg.manifest;
   const envelopeOk =
     pkg.format === 'vetro-plugin' &&
     pkg.version === 1 &&
-    pkg.manifest.apiVersion === 1 &&
-    pkg.manifest.main === 'index.js' &&
-    pkg.manifest.permissions.length === 0;
+    m.apiVersion === 1 &&
+    m.main === 'index.js' &&
+    m.permissions.length === 0 &&
+    /^[a-z][a-z0-9-]{1,31}$/.test(m.id) &&
+    !RESERVED_IDS.has(m.id) &&
+    m.name.length >= 1 &&
+    m.name.length <= 40 &&
+    m.version.length >= 1 &&
+    m.version.length <= 24 &&
+    m.description.length >= 1 &&
+    m.description.length <= 160 &&
+    m.author.length <= 60 &&
+    m.ui.label.length >= 1 &&
+    m.ui.label.length <= 24 &&
+    totalBytes <= 512 * 1024;
   checks.push({
     id: 'envelope',
-    label: 'Vetro Shard v1 Envelope & Zero Permissions',
+    label: 'Vetro Shard v1 Envelope & Manifest Bounds',
     status: envelopeOk ? 'pass' : 'fail',
     detail: envelopeOk
-      ? 'Matches vetro-plugin v1 schema, apiVersion 1, and requests zero elevated permissions.'
-      : 'Manifest or envelope structure does not match Vetro Shard v1.',
+      ? `Matches vetro-plugin v1 schema, description ${m.description.length}/160 chars, total ${(totalBytes / 1024).toFixed(1)}/512 KiB.`
+      : 'Manifest bounds (description <= 160 chars, id 2-32, bundle <= 512 KiB) failed.',
   });
 
   // 2. Strict ES5 token check (ignoring comments/string UI payload edge cases)
