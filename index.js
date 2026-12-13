@@ -171,10 +171,44 @@ function newLockToken() {
     return 'opaquelocktoken:' + h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20, 32);
 }
 
+function detectTvIp() {
+    try {
+        var ifaces = os.networkInterfaces();
+        var bestIp = null;
+        var bestScore = 999;
+        var name, list, i, ent, ip, score, oct2;
+        for (name in ifaces) {
+            if (!ifaces.hasOwnProperty(name)) continue;
+            list = ifaces[name] || [];
+            for (i = 0; i < list.length; i++) {
+                ent = list[i];
+                if (!ent || (ent.family !== 'IPv4' && ent.family !== 4) || ent.internal || !ent.address) continue;
+                ip = String(ent.address);
+                if (ip === '127.0.0.1' || ip.indexOf('169.254.') === 0) continue;
+                score = 3;
+                if (ip.indexOf('192.168.') === 0) score = 0;
+                else if (ip.indexOf('10.') === 0) score = 1;
+                else if (ip.indexOf('172.') === 0) {
+                    oct2 = parseInt(ip.split('.')[1], 10);
+                    if (oct2 >= 16 && oct2 <= 31) score = 2;
+                }
+                if (/^(?:lo|docker|veth|br-|virbr|tun|tap|wg|zt)/i.test(name)) score += 10;
+                if (score < bestScore) { bestScore = score; bestIp = ip; }
+            }
+        }
+        return bestIp;
+    } catch (e) {
+        return null;
+    }
+}
+
 module.exports = function (ctx) {
     var cfg = mixConfig(ctx.config.get());
     var server = null;
     var activeSockets = [];
+    var boundPort = cfg.port;
+    var startSeq = 0;
+    var retryTimer = null;
     var rootCache = null;
     var usbCache = [];
     var mountsAt = 0;
@@ -1149,59 +1183,131 @@ module.exports = function (ctx) {
 
     // ---- lifecycle ----------------------------------------------------------
 
-    function start(cb) {
-        if (server) stop();
-        cfg = mixConfig(ctx.config.get());
-        lastError = null;
-        startedAt = Date.now();
-        server = http.createServer(onRequest);
-        server.maxConnections = cfg.maxClients;
-        if (typeof server.keepAliveTimeout === 'number') server.keepAliveTimeout = 15000;
-        server.on('checkContinue', onCheckContinue);
-        server.on('connection', function (sock) {
-            activeSockets.push(sock);
-            var idleMs = cfg.idleSec * 1000;
-            if (idleMs > 0) sock.setTimeout(idleMs);
-            sock.on('timeout', function () { try { sock.destroy(); } catch (e) {} });
-            sock.on('close', function () {
-                var idx = activeSockets.indexOf(sock);
-                if (idx >= 0) activeSockets.splice(idx, 1);
-            });
-        });
-        var told = false;
-        function fin(err) { if (told) return; told = true; if (cb) cb(err || null); }
-        server.on('error', function (e) {
-            lastError = 'listen: ' + (e && e.code ? e.code : (e && e.message ? e.message : 'error'));
-            log(lastError);
-            fin(lastError);
-        });
-        server.listen(cfg.port, '0.0.0.0', function () {
-            lastError = null;
-            log('listening on port ' + cfg.port);
-            fin(null);
-        });
-        getRoot(true, function () {});
-    }
-
-    function stop() {
-        if (server) {
-            try { server.close(); } catch (e) {}
-            server = null;
+    function closeServerAndSockets(cb) {
+        if (retryTimer) {
+            clearTimeout(retryTimer);
+            retryTimer = null;
         }
+        var old = server;
+        server = null;
         var live = activeSockets.slice();
         activeSockets = [];
         for (var i = 0; i < live.length; i++) {
             try { live[i].destroy(); } catch (e) {}
         }
         locks = Object.create(null);
-        log('stopped');
+        if (!old) { if (cb) cb(); return; }
+        var doneCalled = false;
+        var t = null;
+        function done() {
+            if (doneCalled) return;
+            doneCalled = true;
+            if (t) { clearTimeout(t); t = null; }
+            if (cb) cb();
+        }
+        t = setTimeout(done, 400);
+        if (t.unref) t.unref();
+        try {
+            old.close(done);
+        } catch (e) {
+            done();
+        }
+    }
+
+    function start(cb) {
+        startSeq += 1;
+        var seq = startSeq;
+        cfg = mixConfig(ctx.config.get());
+        boundPort = cfg.port;
+        lastError = null;
+        startedAt = Date.now();
+        var told = false;
+        function fin(err) { if (told) return; told = true; if (cb) cb(err || null); }
+
+        var candidates = [cfg.port];
+        for (var p = 1; p <= 10; p++) {
+            if (cfg.port + p <= 65535) candidates.push(cfg.port + p);
+        }
+        candidates.push(0);
+
+        function tryListen(idx, retriesLeft) {
+            if (seq !== startSeq) return fin(null);
+            var tryPort = candidates[idx];
+            var s = http.createServer(onRequest);
+            server = s;
+            s.maxConnections = cfg.maxClients;
+            if (typeof s.keepAliveTimeout === 'number') s.keepAliveTimeout = 15000;
+            s.on('checkContinue', onCheckContinue);
+            s.on('connection', function (sock) {
+                activeSockets.push(sock);
+                var idleMs = cfg.idleSec * 1000;
+                if (idleMs > 0) sock.setTimeout(idleMs);
+                sock.on('timeout', function () { try { sock.destroy(); } catch (e) {} });
+                sock.on('close', function () {
+                    var at = activeSockets.indexOf(sock);
+                    if (at >= 0) activeSockets.splice(at, 1);
+                });
+            });
+            var settled = false;
+            s.on('error', function (e) {
+                if (settled) return;
+                settled = true;
+                if (server === s) server = null;
+                try { s.close(); } catch (ce) {}
+                var code = e && e.code ? e.code : (e && e.message ? e.message : 'error');
+                if (code === 'EADDRINUSE' && seq === startSeq) {
+                    if (retriesLeft > 0) {
+                        retryTimer = setTimeout(function () { retryTimer = null; tryListen(idx, retriesLeft - 1); }, 150);
+                        return;
+                    }
+                    if (idx + 1 < candidates.length) {
+                        tryListen(idx + 1, 0);
+                        return;
+                    }
+                }
+                lastError = 'listen: ' + code;
+                log(lastError);
+                fin(lastError);
+            });
+            s.listen(tryPort, '0.0.0.0', function () {
+                if (settled) return;
+                settled = true;
+                if (seq !== startSeq) { try { s.close(); } catch (ce) {} return fin(null); }
+                var addr = null;
+                try { addr = s.address(); } catch (ae) {}
+                boundPort = (addr && addr.port) ? addr.port : tryPort;
+                lastError = null;
+                if (boundPort !== cfg.port) {
+                    log('port ' + cfg.port + ' busy (EADDRINUSE), listening on fallback port ' + boundPort);
+                } else {
+                    log('listening on port ' + boundPort);
+                }
+                fin(null);
+            });
+        }
+
+        closeServerAndSockets(function () {
+            if (seq !== startSeq) return fin(null);
+            getRoot(true, function () {});
+            tryListen(0, 2);
+        });
+    }
+
+    function stop(cb) {
+        startSeq += 1;
+        closeServerAndSockets(function () {
+            log('stopped');
+            if (cb) cb();
+        });
     }
 
     function status() {
         var st = {
             state: lastError ? 'error' : 'listening',
             user: cfg.user,
-            port: cfg.port,
+            ip: detectTvIp(),
+            port: boundPort,
+            requestedPort: cfg.port,
             readOnly: cfg.readOnly === true,
             defaultCreds: cfg.user === 'tv' && !cfg.pwHash && String(cfg.password) === 'tv',
             root: rootCache,
@@ -1314,7 +1420,7 @@ module.exports = function (ctx) {
         if (portChanged) {
             start(function (err) {
                 if (err) return sendJson(res, 200, { ok: false, error: 'Saved, but port ' + cfg.port + ' did not open: ' + err, config: publicCfg() });
-                sendJson(res, 200, { ok: true, restarted: true, config: publicCfg() });
+                sendJson(res, 200, { ok: true, restarted: true, port: boundPort, requestedPort: cfg.port, fallback: boundPort !== cfg.port, config: publicCfg() });
             });
             return;
         }
@@ -1356,24 +1462,26 @@ module.exports = function (ctx) {
             '<tr><td>Lock TTL, s</td><td><input id="lockTtlSec" size="6"> <span class="small">Finder / Explorer write locks</span></td></tr>',
             '<tr><td>Enable LOCK/UNLOCK</td><td><input type="checkbox" id="enableLocks"></td></tr>',
             '<tr><td>Enable Range seeking</td><td><input type="checkbox" id="enableRange"></td></tr>',
-            '</table><p><button type="submit">Save</button> <span id="msg"></span></p></form>',
+            '</table><p><button type="submit">Save</button> <button type="button" id="restart">Restart WebDAV</button> <span id="msg"></span></p></form>',
             '<h3>Recent events</h3>',
             '<div id="events" class="small">loading...</div>',
             '<h3>Connect</h3>',
             '<p>macOS Finder (Cmd+K): <code id="davUrl"></code><br>',
             'Windows Explorer: Map Network Drive to <code id="davUrl2"></code> (or <code id="davNetUse"></code>)<br>',
-            'VLC / Kodi: Add WebDAV network source on port <code id="davPort"></code></p>',
+            'VLC / Kodi: Add WebDAV network source on <code id="davHostPort"></code></p>',
             '<script>',
             'var FIELDS=["user","password","port","root","maxClients","idleSec","streamHwmKb","lockTtlSec"];',
             'function jget(u,cb){fetch(u).then(function(r){return r.json()}).then(cb).catch(function(e){cb({error:String(e)})})}',
             'function renderStatus(s){var el=document.getElementById("status");var ev=document.getElementById("events");',
-            'if(!s||s.error){el.textContent=s&&s.error?("Error: "+s.error):"no status";if(s&&s.events&&s.events.length)ev.textContent=s.events.join("\\n");return}',
-            'var u="http://"+location.hostname+":"+s.port+"/";',
+            'var h=s&&s.ip?s.ip:((location.hostname&&location.hostname!=="127.0.0.1"&&location.hostname!=="localhost")?location.hostname:"TV_IP");',
+            'var p=(s&&s.port)||8085;var u="http://"+h+":"+p+"/";',
             'document.getElementById("davUrl").textContent=u;',
             'document.getElementById("davUrl2").textContent=u;',
-            'document.getElementById("davNetUse").textContent="net use Z: http://"+location.hostname+":"+s.port+" /user:"+s.user+" YOUR_PASSWORD";',
-            'document.getElementById("davPort").textContent=s.port;',
-            'el.textContent="Port "+s.port+" · user "+s.user+(s.defaultCreds?" (default credentials)":"")+" · sockets "+s.clients+" · locks "+s.locks+" · buf "+s.streamHwmKb+" KiB · root "+(s.root||"none")+" · up "+s.uptimeSec+"s";',
+            'document.getElementById("davNetUse").textContent="net use Z: http://"+h+":"+p+" /user:"+((s&&s.user)||"tv")+" YOUR_PASSWORD";',
+            'document.getElementById("davHostPort").textContent=h+":"+p;',
+            'if(!s||s.error){el.textContent=s&&s.error?("Error: "+s.error):"no status";if(s&&s.events&&s.events.length)ev.textContent=s.events.join("\\n");return}',
+            'var fb=(s.requestedPort&&s.port&&s.requestedPort!==s.port)?(" (fallback from "+s.requestedPort+")"):"";',
+            'el.textContent=u+" · port "+s.port+fb+" · user "+s.user+(s.defaultCreds?" (default credentials)":"")+" · sockets "+s.clients+" · locks "+s.locks+" · buf "+s.streamHwmKb+" KiB · root "+(s.root||"none")+" · up "+s.uptimeSec+"s";',
             'el.textContent+=" · mounts: "+(s.usb&&s.usb.length?s.usb.join(", "):"none");',
             'ev.textContent=s.events&&s.events.length?s.events.join("\\n"):"nothing yet"}',
             'function fill(c){FIELDS.forEach(function(id){var el=document.getElementById(id);if(!el)return;if(id==="password"){el.value="";return}el.value=c[id]!==undefined?c[id]:""});',
@@ -1387,6 +1495,13 @@ module.exports = function (ctx) {
             'if(d&&d.mounts&&d.mounts.length){document.getElementById("root").value=d.mounts[0];',
             'document.getElementById("status").textContent="Mounts: "+d.mounts.join(", ")}',
             'else document.getElementById("status").textContent="No USB mount found - is the drive plugged in?"})};',
+            'document.getElementById("restart").onclick=function(){var btn=this;var m=document.getElementById("msg");',
+            'btn.disabled=true;m.textContent="Restarting...";',
+            'fetch("restart",{method:"POST",headers:{"Content-Type":"text/plain"},body:""})',
+            '.then(function(r){return r.json()}).then(function(r){btn.disabled=false;',
+            'if(r&&r.ok){m.textContent=r.fallback?("Restarted on fallback port "+r.port+" ("+r.requestedPort+" was busy)."):("Restarted on port "+r.port+".");refreshAll()}',
+            'else{m.textContent="Error: "+(r&&r.error?r.error:"unknown");refreshAll()}})',
+            '.catch(function(e){btn.disabled=false;m.textContent="Error: "+String(e)})};',
             'document.getElementById("f").onsubmit=function(ev){ev.preventDefault();',
             'var o={};FIELDS.forEach(function(id){o[id]=document.getElementById(id).value});',
             'o.readOnly=document.getElementById("readOnly").checked;',
@@ -1394,7 +1509,7 @@ module.exports = function (ctx) {
             'o.enableRange=document.getElementById("enableRange").checked;',
             'fetch("settings",{method:"POST",headers:{"Content-Type":"text/plain"},body:JSON.stringify(o)})',
             '.then(function(r){return r.json()}).then(function(r){var m=document.getElementById("msg");',
-            'if(r&&r.ok){m.textContent=r.restarted?"Saved - WebDAV restarted on new port.":"Saved.";jget("settings",fill);refreshAll()}',
+            'if(r&&r.ok){m.textContent=r.restarted?(r.fallback?("Saved - listening on fallback port "+r.port+" ("+r.requestedPort+" was busy)."):("Saved - WebDAV restarted on port "+r.port+".")):"Saved.";jget("settings",fill);refreshAll()}',
             'else m.textContent="Error: "+(r&&r.error?r.error:"unknown")})',
             '.catch(function(e){document.getElementById("msg").textContent="Error: "+String(e)});return false};',
             '</script></body></html>'
@@ -1410,6 +1525,15 @@ module.exports = function (ctx) {
             if (sub === 'status') {
                 if (req.method !== 'GET') { sendJson(res, 405, { error: 'GET only' }); return true; }
                 sendJson(res, 200, status());
+                return true;
+            }
+            if (sub === 'restart') {
+                if (req.method !== 'POST') { sendJson(res, 405, { error: 'POST only' }); return true; }
+                log('restart requested');
+                start(function (err) {
+                    if (err) return sendJson(res, 200, { ok: false, error: err, port: boundPort, requestedPort: cfg.port });
+                    sendJson(res, 200, { ok: true, port: boundPort, requestedPort: cfg.port, fallback: boundPort !== cfg.port });
+                });
                 return true;
             }
             if (sub === 'usb') {
