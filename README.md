@@ -8,12 +8,12 @@ Tested for **Samsung SmartTV QA43Q65BAKXXT (Tizen 6.5)** with external USB HDD s
 
 Download the pre-packaged `.vplugin` bundle directly from GitHub Releases and upload it into Vetro:
 
-- **[Download webdav-server-0.1.3.vplugin (Latest Release)](https://github.com/luciusrockwing/vetro-webdav-server/releases/latest/download/webdav-server-0.1.3.vplugin)**
-- **[Download webdav-server-0.1.3.vplugin.sha256](https://github.com/luciusrockwing/vetro-webdav-server/releases/latest/download/webdav-server-0.1.3.vplugin.sha256)**
-- **[View Release v0.1.3](https://github.com/luciusrockwing/vetro-webdav-server/releases/tag/v0.1.3)**
+- **[Download webdav-server-0.1.4.vplugin (Latest Release)](https://github.com/luciusrockwing/vetro-webdav-server/releases/latest/download/webdav-server-0.1.4.vplugin)**
+- **[Download webdav-server-0.1.4.vplugin.sha256](https://github.com/luciusrockwing/vetro-webdav-server/releases/latest/download/webdav-server-0.1.4.vplugin.sha256)**
+- **[View Release v0.1.4](https://github.com/luciusrockwing/vetro-webdav-server/releases/tag/v0.1.4)**
 
 > [!NOTE]
-> Verify the downloaded package against `webdav-server-0.1.3.vplugin.sha256` before installing if transferring over untrusted networks.
+> Verify the downloaded package against `webdav-server-0.1.4.vplugin.sha256` before installing if transferring over untrusted networks.
 
 ## Key Capabilities
 
@@ -24,10 +24,10 @@ Download the pre-packaged `.vplugin` bundle directly from GitHub Releases and up
 
 ## Installation on Samsung TV (Vetro)
 
-1. Download **[`webdav-server-0.1.3.vplugin`](https://github.com/luciusrockwing/vetro-webdav-server/releases/latest/download/webdav-server-0.1.3.vplugin)** from the latest release.
+1. Download **[`webdav-server-0.1.4.vplugin`](https://github.com/luciusrockwing/vetro-webdav-server/releases/latest/download/webdav-server-0.1.4.vplugin)** from the latest release.
 2. Open the Vetro dashboard in your browser and go to **Vetro Shards**.
 3. Enable **Developer mode** (required for installing local/unsigned `.vplugin` packages).
-4. Select **Add a plugin** -> **or from a file** and choose `webdav-server-0.1.3.vplugin`.
+4. Select **Add a plugin** -> **or from a file** and choose `webdav-server-0.1.4.vplugin`.
 5. Switch **USB WebDAV Server** **ON** in Vetro Shards (required before opening its tab or connecting), then click the **WebDAV** tab in Vetro to view the TV's detected LAN URL (`http://TV_IP:8085/`), check USB mounts, restart the server cleanly with **Restart WebDAV**, or update your password.
 
 > [!NOTE]

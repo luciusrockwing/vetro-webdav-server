@@ -125,7 +125,7 @@ export async function POST(req: NextRequest) {
   const branch = String(body.branch || 'main').trim();
   const commitMessage =
     String(body.message || '').trim() ||
-    'feat: v0.1.3 WebDAV Shard - EADDRINUSE fix, real TV IP display, and restart control';
+    'feat: release v0.1.4 WebDAV Shard (.vplugin package update)';
 
   const repoBaseUrl = `https://api.github.com/repos/${encodeURIComponent(
     owner

@@ -12,7 +12,7 @@ export function generateManifest(cfg: WebDavPluginConfig): VetroManifest {
   return {
     id: (cfg.id.trim() || 'webdav-server').slice(0, 32),
     name: (cfg.name.trim() || 'USB WebDAV Server').slice(0, 40),
-    version: (cfg.version.trim() || '0.1.3').slice(0, 24),
+    version: (cfg.version.trim() || '0.1.4').slice(0, 24),
     apiVersion: 1,
     permissions: [],
     author: (cfg.author.trim() || 'Vetro Community').slice(0, 60),
@@ -59,7 +59,7 @@ export function generateReadme(cfg: WebDavPluginConfig): string {
     '## Install on Samsung TV (Vetro)',
     '',
     '1. Open Vetro Dashboard on your browser -> **Vetro Shards** -> enable **Developer mode**.',
-    '2. Click **Add a plugin** -> **or from a file** -> upload `' + (cfg.id || 'webdav-server') + '-' + (cfg.version || '0.1.3') + '.vplugin`.',
+    '2. Click **Add a plugin** -> **or from a file** -> upload `' + (cfg.id || 'webdav-server') + '-' + (cfg.version || '0.1.4') + '.vplugin`.',
     '3. Switch the plugin **ON**, then open the **' + (cfg.uiLabel || 'WebDAV') + '** tab to inspect mounts and change your password.',
     '',
     '## Connect',

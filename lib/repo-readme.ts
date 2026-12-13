@@ -5,7 +5,7 @@ export function generateRepoReadme(
   repoSlug = 'luciusrockwing/vetro-webdav-server'
 ): string {
   const id = cfg.id.trim() || 'webdav-server';
-  const version = cfg.version.trim() || '0.1.3';
+  const version = cfg.version.trim() || '0.1.4';
   const name = cfg.name.trim() || 'USB WebDAV Server';
   const uiLabel = cfg.uiLabel.trim() || 'WebDAV';
   const port = cfg.port || 8085;

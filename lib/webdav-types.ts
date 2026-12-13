@@ -62,7 +62,7 @@ export interface RamBudgetEstimate {
 export const DEFAULT_PLUGIN_CONFIG: WebDavPluginConfig = {
   id: 'webdav-server',
   name: 'USB WebDAV Server',
-  version: '0.1.3',
+  version: '0.1.4',
   author: 'Vetro Community',
   uiLabel: 'WebDAV',
   description:
