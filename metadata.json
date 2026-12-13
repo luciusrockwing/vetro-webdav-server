@@ -1,0 +1,6 @@
+{
+  "name": "WebDAV Shard Studio",
+  "description": "Low-RAM USB WebDAV server plugin generator and .vplugin packager for Vetro on Samsung Tizen TVs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
