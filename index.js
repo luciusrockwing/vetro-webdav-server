@@ -96,7 +96,7 @@ function xmlEsc(s) {
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
-        .replace(/'/g, '&apos;');
+        .replace(/'/g, '&#39;');
 }
 
 function encodeDavHref(rel, isDir) {
@@ -336,19 +336,19 @@ module.exports = function (ctx) {
                     rootCache = null;
                     listMounts(function (found) {
                         if (!found.length) return cb(null);
-                        resolveRoot(found[0], function (r) { if (r) rootCache = r; cb(rootCache); });
+                        resolveRoot(found[0], function (r) { if (r && r !== rootCache) log('usb root: ' + r); if (r) rootCache = r; cb(rootCache); });
                     });
                 });
                 return;
             }
             listMounts(function (found) {
                 if (!found.length) return cb(rootCache);
-                resolveRoot(found[0], function (r) { if (r) rootCache = r; cb(rootCache); });
+                resolveRoot(found[0], function (r) { if (r && r !== rootCache) log('usb root: ' + r); if (r) rootCache = r; cb(rootCache); });
             });
             return;
         }
         if (rootCache && !force) return cb(rootCache);
-        resolveRoot(cfg.root, function (r) { if (r) rootCache = r; cb(rootCache); });
+        resolveRoot(cfg.root, function (r) { if (r && r !== rootCache) log('usb root: ' + r); if (r) rootCache = r; cb(rootCache); });
     }
 
     // ---- path sandbox -------------------------------------------------------
@@ -370,6 +370,27 @@ module.exports = function (ctx) {
             out.push(seg);
         }
         return '/' + out.join('/');
+    }
+
+    function splitDavRoot(davPath) {
+        var m = /^(\/davwwwroot)(\/.*)?$/i.exec(String(davPath || '/'));
+        if (!m) return { prefix: '', path: davPath };
+        return { prefix: m[1], path: m[2] || '/' };
+    }
+
+    function resolveVirtualDav(root, davPath, cb) {
+        var sp = splitDavRoot(davPath);
+        if (!sp.prefix) return cb(davPath, '');
+        fs.stat(path.join(root, sp.prefix.slice(1)), function (err) {
+            if (!err) return cb(davPath, '');
+            cb(sp.path, sp.prefix);
+        });
+    }
+
+    function joinDavHref(prefix, rel, isDir) {
+        var base = prefix || '';
+        if (!rel || rel === '/') return base ? encodeDavHref(base, true) : '/';
+        return encodeDavHref(base + rel, isDir);
     }
 
     function resolveDav(root, davPath) {
@@ -666,7 +687,7 @@ module.exports = function (ctx) {
         });
     }
 
-    function handlePropfind(req, res, davPath, root) {
+    function handlePropfind(req, res, davPath, root, hrefPrefix) {
         var depthRaw = String((req.headers && req.headers.depth) || '1').trim().toLowerCase();
         if (depthRaw !== '0' && depthRaw !== '1') {
             sendXml(res, 403, '<?xml version="1.0" encoding="utf-8"?><D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>');
@@ -676,11 +697,11 @@ module.exports = function (ctx) {
             if (bErr) return sendText(res, 413, bErr);
             var want = parseRequestedProps(body);
             var full = resolveDav(root, davPath);
-            if (!full) return sendText(res, 404, 'Not found');
+            if (!full) { log('404 PROPFIND ' + davPath); return sendText(res, 404, 'Not found'); }
             safePath(root, full, function (safe) {
-                if (!safe) return sendText(res, 404, 'Not found');
+                if (!safe) { log('404 PROPFIND ' + davPath); return sendText(res, 404, 'Not found'); }
                 fs.stat(safe, function (err, st) {
-                    if (err) return sendText(res, 404, 'Not found');
+                    if (err) { log('404 PROPFIND ' + davPath); return sendText(res, 404, 'Not found'); }
                     var isDir = st.isDirectory();
                     res.writeHead(207, {
                         'Content-Type': 'application/xml; charset=utf-8',
@@ -688,7 +709,7 @@ module.exports = function (ctx) {
                     });
                     var head = '<?xml version="1.0" encoding="utf-8"?>\n<D:multistatus xmlns:D="DAV:">\n';
                     var selfName = davPath === '/' ? 'USB' : path.basename(safe);
-                    var selfLine = buildPropResponse(encodeDavHref(davPath, isDir), selfName, st, getLock(davPath), want);
+                    var selfLine = buildPropResponse(joinDavHref(hrefPrefix, davPath, isDir), selfName, st, getLock(davPath), want);
                     if (!isDir || depthRaw === '0') {
                         res.end(head + selfLine + '</D:multistatus>');
                         return;
@@ -728,7 +749,7 @@ module.exports = function (ctx) {
                         function emitChild(name, cst) {
                             if (aborted) return;
                             var childDav = (davPath === '/' ? '' : davPath) + '/' + name;
-                            var chunk = buildPropResponse(encodeDavHref(childDav, cst.isDirectory()), name, cst, getLock(childDav), want);
+                            var chunk = buildPropResponse(joinDavHref(hrefPrefix, childDav, cst.isDirectory()), name, cst, getLock(childDav), want);
                             if (res.write(chunk)) next();
                             else res.once('drain', next);
                         }
@@ -739,7 +760,7 @@ module.exports = function (ctx) {
         });
     }
 
-    function handleProppatch(req, res, davPath, root) {
+    function handleProppatch(req, res, davPath, root, hrefPrefix) {
         if (cfg.readOnly) return sendText(res, 403, 'Read-only server');
         if (lockDenied(req, davPath)) return sendText(res, 423, 'Resource is locked');
         readSmallBody(req, function (bErr) {
@@ -751,7 +772,7 @@ module.exports = function (ctx) {
                 fs.stat(safe, function (err, st) {
                     if (err) return sendText(res, 404, 'Not found');
                     var xml = '<?xml version="1.0" encoding="utf-8"?>\n<D:multistatus xmlns:D="DAV:">\n' +
-                        '<D:response><D:href>' + xmlEsc(encodeDavHref(davPath, st.isDirectory())) + '</D:href>' +
+                        '<D:response><D:href>' + xmlEsc(joinDavHref(hrefPrefix, davPath, st.isDirectory())) + '</D:href>' +
                         '<D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>' +
                         '</D:response></D:multistatus>';
                     sendXml(res, 207, xml);
@@ -777,14 +798,79 @@ module.exports = function (ctx) {
         return { start: start, end: end };
     }
 
-    function handleGetOrHead(req, res, davPath, root, isHead) {
+    function streamHtmlDir(res, safe, davPath, hrefPrefix, root) {
+        res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store'
+        });
+        var displayPath = (hrefPrefix || '') + davPath;
+        var head = '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+            '<title>Index of ' + xmlEsc(displayPath) + '</title>' +
+            '<style>body{font:14px/1.6 system-ui,sans-serif;margin:20px;max-width:860px}a{text-decoration:none}a:hover{text-decoration:underline}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px 8px;border-bottom:1px solid #ddd}td.sz{text-align:right;font-family:monospace}</style>' +
+            '</head><body><h2>Index of ' + xmlEsc(displayPath) + '</h2>' +
+            '<table><thead><tr><th>Name</th><th style="text-align:right">Size</th></tr></thead><tbody>';
+        if (davPath !== '/') {
+            var parentDav = davPath.slice(0, davPath.lastIndexOf('/')) || '/';
+            head += '<tr><td><a href="' + xmlEsc(joinDavHref(hrefPrefix, parentDav, true)) + '">../</a></td><td class="sz">-</td></tr>';
+        }
+        res.write(head);
+        fs.readdir(safe, function (e2, names) {
+            if (e2 || !names) { res.end('</tbody></table></body></html>'); return; }
+            names.sort();
+            if (names.length > LIST_CAP) names = names.slice(0, LIST_CAP);
+            var at = 0, aborted = false;
+            res.on('close', function () { aborted = true; });
+            function next() {
+                if (aborted) return;
+                if (at >= names.length) { res.end('</tbody></table></body></html>'); return; }
+                var name = names[at++];
+                var childFull = path.join(safe, name);
+                fs.lstat(childFull, function (e3, lst) {
+                    if (e3 || aborted) return next();
+                    if (lst.isSymbolicLink && lst.isSymbolicLink()) {
+                        fs.realpath(childFull, function (e4, rp) {
+                            if (e4 || aborted) return next();
+                            if (rp !== root && rp.slice(0, root.length + 1) !== root + '/') return next();
+                            fs.stat(rp, function (e5, tgt) {
+                                if (e5 || aborted) return next();
+                                emit(name, tgt);
+                            });
+                        });
+                        return;
+                    }
+                    emit(name, lst);
+                });
+            }
+            function emit(name, cst) {
+                if (aborted) return;
+                var isDir = cst.isDirectory();
+                var childDav = (davPath === '/' ? '' : davPath) + '/' + name;
+                var row = '<tr><td><a href="' + xmlEsc(joinDavHref(hrefPrefix, childDav, isDir)) + '">' +
+                    xmlEsc(name + (isDir ? '/' : '')) + '</a></td><td class="sz">' +
+                    (isDir ? '-' : String(cst.size)) + '</td></tr>\n';
+                if (res.write(row)) next();
+                else res.once('drain', next);
+            }
+            next();
+        });
+    }
+
+    function handleGetOrHead(req, res, davPath, root, isHead, hrefPrefix) {
         var full = resolveDav(root, davPath);
-        if (!full) return sendText(res, 404, 'Not found');
+        if (!full) { log('404 ' + (isHead ? 'HEAD ' : 'GET ') + davPath); return sendText(res, 404, 'Not found'); }
         safePath(root, full, function (safe) {
-            if (!safe) return sendText(res, 404, 'Not found');
+            if (!safe) { log('404 ' + (isHead ? 'HEAD ' : 'GET ') + davPath); return sendText(res, 404, 'Not found'); }
             fs.stat(safe, function (err, st) {
-                if (err) return sendText(res, 404, 'Not found');
+                if (err) {
+                    if (davPath === '/favicon.ico') return sendEmpty(res, 204);
+                    log('404 ' + (isHead ? 'HEAD ' : 'GET ') + davPath);
+                    return sendText(res, 404, 'Not found');
+                }
                 if (st.isDirectory()) {
+                    var accept = String((req.headers && req.headers.accept) || '');
+                    if (!isHead && accept.indexOf('text/html') >= 0) {
+                        return streamHtmlDir(res, safe, davPath, hrefPrefix, root);
+                    }
                     var info = 'Directory: ' + davPath + '\nConnect via a WebDAV client (Finder, Windows Explorer, VLC, Kodi).';
                     if (isHead) return sendEmpty(res, 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(info, 'utf8') });
                     return sendText(res, 200, info);
@@ -909,55 +995,58 @@ module.exports = function (ctx) {
         if (cfg.readOnly) return sendText(res, 403, 'Read-only server');
         if (davPath === '/') return sendText(res, 403, 'Cannot move or copy root');
         if (isMove && lockDenied(req, davPath)) return sendText(res, 423, 'Source is locked');
-        var destDav = parseDestination(req);
-        if (destDav === 'CROSS_HOST') return sendText(res, 502, 'Cross-host destination unsupported');
-        if (!destDav || destDav === '/') return sendText(res, 400, 'Invalid Destination header');
-        if (destDav === davPath) return sendText(res, 403, 'Source and destination are identical');
-        if (destDav.indexOf(davPath + '/') === 0) return sendText(res, 403, 'Cannot move/copy into a child of itself');
-        if (lockDenied(req, destDav)) return sendText(res, 423, 'Destination is locked');
-        var overwrite = String((req.headers && req.headers.overwrite) || 'T').toUpperCase() !== 'F';
-        var srcFull = resolveDav(root, davPath);
-        var dstFull = resolveDav(root, destDav);
-        safePath(root, srcFull, function (srcSafe) {
-            if (!srcSafe) return sendText(res, 404, 'Source not found');
-            fs.stat(srcSafe, function (eSrc) {
-                if (eSrc) return sendText(res, 404, 'Source not found');
-                safePath(root, dstFull, function (dstSafe) {
-                    if (!dstSafe || dstSafe === root) return sendText(res, 409, 'Invalid destination');
-                    fs.stat(dstSafe, function (eDst) {
-                        var existed = !eDst;
-                        if (existed && !overwrite) return sendText(res, 412, 'Destination exists');
-                        function proceed() {
-                            if (isMove) {
-                                fs.rename(srcSafe, dstSafe, function (rErr) {
-                                    if (!rErr) {
-                                        delete locks[davPath];
-                                        return sendEmpty(res, existed ? 204 : 201);
-                                    }
-                                    if (rErr.code !== 'EXDEV') return sendText(res, 500, 'Move failed');
-                                    copyTree(srcSafe, dstSafe, root, function (cErr) {
-                                        if (cErr) return sendText(res, 500, 'Move copy failed');
-                                        rmTree(srcSafe, root, function () {
+        var rawDest = parseDestination(req);
+        if (rawDest === 'CROSS_HOST') return sendText(res, 502, 'Cross-host destination unsupported');
+        if (!rawDest || rawDest === '/') return sendText(res, 400, 'Invalid Destination header');
+        resolveVirtualDav(root, rawDest, function (destDav) {
+            if (!destDav || destDav === '/') return sendText(res, 400, 'Invalid Destination header');
+            if (destDav === davPath) return sendText(res, 403, 'Source and destination are identical');
+            if (destDav.indexOf(davPath + '/') === 0) return sendText(res, 403, 'Cannot move/copy into a child of itself');
+            if (lockDenied(req, destDav)) return sendText(res, 423, 'Destination is locked');
+            var overwrite = String((req.headers && req.headers.overwrite) || 'T').toUpperCase() !== 'F';
+            var srcFull = resolveDav(root, davPath);
+            var dstFull = resolveDav(root, destDav);
+            safePath(root, srcFull, function (srcSafe) {
+                if (!srcSafe) return sendText(res, 404, 'Source not found');
+                fs.stat(srcSafe, function (eSrc) {
+                    if (eSrc) return sendText(res, 404, 'Source not found');
+                    safePath(root, dstFull, function (dstSafe) {
+                        if (!dstSafe || dstSafe === root) return sendText(res, 409, 'Invalid destination');
+                        fs.stat(dstSafe, function (eDst) {
+                            var existed = !eDst;
+                            if (existed && !overwrite) return sendText(res, 412, 'Destination exists');
+                            function proceed() {
+                                if (isMove) {
+                                    fs.rename(srcSafe, dstSafe, function (rErr) {
+                                        if (!rErr) {
                                             delete locks[davPath];
-                                            sendEmpty(res, existed ? 204 : 201);
+                                            return sendEmpty(res, existed ? 204 : 201);
+                                        }
+                                        if (rErr.code !== 'EXDEV') return sendText(res, 500, 'Move failed');
+                                        copyTree(srcSafe, dstSafe, root, function (cErr) {
+                                            if (cErr) return sendText(res, 500, 'Move copy failed');
+                                            rmTree(srcSafe, root, function () {
+                                                delete locks[davPath];
+                                                sendEmpty(res, existed ? 204 : 201);
+                                            });
                                         });
                                     });
+                                    return;
+                                }
+                                copyTree(srcSafe, dstSafe, root, function (cErr) {
+                                    if (cErr) return sendText(res, 500, 'Copy failed');
+                                    sendEmpty(res, existed ? 204 : 201);
                                 });
-                                return;
                             }
-                            copyTree(srcSafe, dstSafe, root, function (cErr) {
-                                if (cErr) return sendText(res, 500, 'Copy failed');
-                                sendEmpty(res, existed ? 204 : 201);
-                            });
-                        }
-                        if (existed) {
-                            rmTree(dstSafe, root, function (rmErr) {
-                                if (rmErr) return sendText(res, 500, 'Could not overwrite destination');
+                            if (existed) {
+                                rmTree(dstSafe, root, function (rmErr) {
+                                    if (rmErr) return sendText(res, 500, 'Could not overwrite destination');
+                                    proceed();
+                                });
+                            } else {
                                 proceed();
-                            });
-                        } else {
-                            proceed();
-                        }
+                            }
+                        });
                     });
                 });
             });
@@ -1013,27 +1102,29 @@ module.exports = function (ctx) {
         checkAuth(req, res, function () {
             var method = String(req.method || 'GET').toUpperCase();
             if (method === 'OPTIONS') return handleOptions(req, res);
-            var davPath = decodeDavPath(req.url);
-            if (!davPath) return sendText(res, 400, 'Invalid path');
+            var rawDavPath = decodeDavPath(req.url);
+            if (!rawDavPath) return sendText(res, 400, 'Invalid path');
             getRoot(false, function (root) {
-                if (!root) return sendText(res, 503, 'No USB drive found');
-                if (method === 'PROPFIND') return handlePropfind(req, res, davPath, root);
-                if (method === 'PROPPATCH') return handleProppatch(req, res, davPath, root);
-                if (method === 'GET') return handleGetOrHead(req, res, davPath, root, false);
-                if (method === 'HEAD') return handleGetOrHead(req, res, davPath, root, true);
-                if (method === 'PUT') {
-                    preflightPut(req, res, davPath, root, function (safe, isNew) {
-                        streamPut(req, res, safe, isNew);
-                    });
-                    return;
-                }
-                if (method === 'MKCOL') return handleMkcol(req, res, davPath, root);
-                if (method === 'DELETE') return handleDelete(req, res, davPath, root);
-                if (method === 'COPY') return handleCopyOrMove(req, res, davPath, root, false);
-                if (method === 'MOVE') return handleCopyOrMove(req, res, davPath, root, true);
-                if (method === 'LOCK') return handleLock(req, res, davPath, root);
-                if (method === 'UNLOCK') return handleUnlock(req, res, davPath);
-                sendText(res, 405, 'Method not allowed');
+                if (!root) { log('503 ' + method + ' ' + rawDavPath + ' (no USB)'); return sendText(res, 503, 'No USB drive found'); }
+                resolveVirtualDav(root, rawDavPath, function (davPath, hrefPrefix) {
+                    if (method === 'PROPFIND') return handlePropfind(req, res, davPath, root, hrefPrefix);
+                    if (method === 'PROPPATCH') return handleProppatch(req, res, davPath, root, hrefPrefix);
+                    if (method === 'GET') return handleGetOrHead(req, res, davPath, root, false, hrefPrefix);
+                    if (method === 'HEAD') return handleGetOrHead(req, res, davPath, root, true, hrefPrefix);
+                    if (method === 'PUT') {
+                        preflightPut(req, res, davPath, root, function (safe, isNew) {
+                            streamPut(req, res, safe, isNew);
+                        });
+                        return;
+                    }
+                    if (method === 'MKCOL') return handleMkcol(req, res, davPath, root);
+                    if (method === 'DELETE') return handleDelete(req, res, davPath, root);
+                    if (method === 'COPY') return handleCopyOrMove(req, res, davPath, root, false);
+                    if (method === 'MOVE') return handleCopyOrMove(req, res, davPath, root, true);
+                    if (method === 'LOCK') return handleLock(req, res, davPath, root);
+                    if (method === 'UNLOCK') return handleUnlock(req, res, davPath);
+                    sendText(res, 405, 'Method not allowed');
+                });
             });
         });
     }
@@ -1042,13 +1133,15 @@ module.exports = function (ctx) {
         checkAuth(req, res, function () {
             var method = String(req.method || '').toUpperCase();
             if (method !== 'PUT') { res.writeContinue(); onRequest(req, res); return; }
-            var davPath = decodeDavPath(req.url);
-            if (!davPath) return sendText(res, 400, 'Invalid path');
+            var rawDavPath = decodeDavPath(req.url);
+            if (!rawDavPath) return sendText(res, 400, 'Invalid path');
             getRoot(false, function (root) {
                 if (!root) return sendText(res, 503, 'No USB drive found');
-                preflightPut(req, res, davPath, root, function (safe, isNew) {
-                    res.writeContinue();
-                    streamPut(req, res, safe, isNew);
+                resolveVirtualDav(root, rawDavPath, function (davPath) {
+                    preflightPut(req, res, davPath, root, function (safe, isNew) {
+                        res.writeContinue();
+                        streamPut(req, res, safe, isNew);
+                    });
                 });
             });
         });
@@ -1228,7 +1321,7 @@ module.exports = function (ctx) {
         sendJson(res, 200, { ok: true, config: publicCfg() });
     }
 
-    function uiPage(res) {
+    function uiPage(res, isHead) {
         var html = [
             '<!doctype html><html><head><meta charset="utf-8">',
             '<meta name="viewport" content="width=device-width,initial-scale=1">',
@@ -1273,8 +1366,8 @@ module.exports = function (ctx) {
             '<script>',
             'var FIELDS=["user","password","port","root","maxClients","idleSec","streamHwmKb","lockTtlSec"];',
             'function jget(u,cb){fetch(u).then(function(r){return r.json()}).then(cb).catch(function(e){cb({error:String(e)})})}',
-            'function renderStatus(s){var el=document.getElementById("status");',
-            'if(!s||s.error){el.textContent=s&&s.error?("Error: "+s.error):"no status";return}',
+            'function renderStatus(s){var el=document.getElementById("status");var ev=document.getElementById("events");',
+            'if(!s||s.error){el.textContent=s&&s.error?("Error: "+s.error):"no status";if(s&&s.events&&s.events.length)ev.textContent=s.events.join("\\n");return}',
             'var u="http://"+location.hostname+":"+s.port+"/";',
             'document.getElementById("davUrl").textContent=u;',
             'document.getElementById("davUrl2").textContent=u;',
@@ -1282,7 +1375,6 @@ module.exports = function (ctx) {
             'document.getElementById("davPort").textContent=s.port;',
             'el.textContent="Port "+s.port+" · user "+s.user+(s.defaultCreds?" (default credentials)":"")+" · sockets "+s.clients+" · locks "+s.locks+" · buf "+s.streamHwmKb+" KiB · root "+(s.root||"none")+" · up "+s.uptimeSec+"s";',
             'el.textContent+=" · mounts: "+(s.usb&&s.usb.length?s.usb.join(", "):"none");',
-            'var ev=document.getElementById("events");',
             'ev.textContent=s.events&&s.events.length?s.events.join("\\n"):"nothing yet"}',
             'function fill(c){FIELDS.forEach(function(id){var el=document.getElementById(id);if(!el)return;if(id==="password"){el.value="";return}el.value=c[id]!==undefined?c[id]:""});',
             'document.getElementById("readOnly").checked=c.readOnly===true||c.readOnly==="true";',
@@ -1307,14 +1399,14 @@ module.exports = function (ctx) {
             '.catch(function(e){document.getElementById("msg").textContent="Error: "+String(e)});return false};',
             '</script></body></html>'
         ].join('\n');
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(html);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html, 'utf8'), 'Cache-Control': 'no-store' });
+        if (isHead) res.end(); else res.end(html);
     }
 
     function route(req, res, sub) {
         try {
-            sub = String(sub || '').replace(/\?.*$/, '').replace(/^\/+/, '');
-            if (sub === 'ui' && req.method === 'GET') { uiPage(res); return true; }
+            sub = String(sub || '').replace(/\?.*$/, '').replace(/^\/+|\/+$/g, '');
+            if ((sub === 'ui' || sub === '') && (req.method === 'GET' || req.method === 'HEAD')) { uiPage(res, req.method === 'HEAD'); return true; }
             if (sub === 'status') {
                 if (req.method !== 'GET') { sendJson(res, 405, { error: 'GET only' }); return true; }
                 sendJson(res, 200, status());
@@ -1327,7 +1419,7 @@ module.exports = function (ctx) {
                 });
                 return true;
             }
-            if (sub === 'settings') {
+            if (sub === 'settings' || sub === 'config') {
                 if (req.method === 'GET') { sendJson(res, 200, publicCfg()); return true; }
                 if (req.method === 'POST') {
                     readBody(req, function (err, body) {
