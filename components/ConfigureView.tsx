@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { AlertTriangle, CheckCircle2, RotateCcw } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ExternalLink, RotateCcw } from 'lucide-react';
 import { RamBudgetEstimate, WebDavPluginConfig } from '@/lib/webdav-types';
 import { ConfigValidationError } from '@/lib/webdav-validator';
 
@@ -438,11 +438,31 @@ export default function ConfigureView({
           </div>
 
           <div className="flex-1 rounded-xl border border-[#E2E8F0] bg-white p-6">
-            <h2 className="text-base font-semibold text-[#0F172A]">
-              WebDAV vs. Reference FTP Shard
-            </h2>
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h2 className="text-base font-semibold text-[#0F172A]">
+                WebDAV vs. Reference FTP Shard
+              </h2>
+              <a
+                href="https://github.com/luciusrockwing/vetro-ftp-server"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 whitespace-nowrap text-xs font-medium text-[#2563EB] hover:underline"
+              >
+                <span>luciusrockwing/vetro-ftp-server</span>
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            </div>
             <p className="mt-1 text-xs text-[#475569]">
-              Retains the safety and low-RAM footprint of ftp-server-0.2.1 while upgrading protocol ergonomics.
+              Retains the safety and low-RAM footprint of{' '}
+              <a
+                href="https://github.com/luciusrockwing/vetro-ftp-server"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-[#0F172A] underline decoration-[#CBD5E1] underline-offset-2 hover:text-[#2563EB]"
+              >
+                ftp-server-0.2.1
+              </a>{' '}
+              while upgrading protocol ergonomics.
             </p>
 
             <div className="mt-4 overflow-hidden rounded-lg border border-[#E2E8F0]">
